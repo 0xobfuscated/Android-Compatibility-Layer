@@ -2,7 +2,12 @@ package android.app;
 
 import android.content.Context;
 import android.content.DialogInterface;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -30,6 +35,16 @@ public class AlertDialog extends Dialog implements DialogInterface
     private static final int BUTTON_GAP_DP = 8;
     private static final float TITLE_SIZE_SP = 20f;
     private static final float MESSAGE_SIZE_SP = 16f;
+    private static final int CARD_COLOR = 0xFF2A2D34;
+    private static final int CARD_STROKE_COLOR = 0x33FFFFFF;
+    private static final int TITLE_COLOR = 0xFFFFFFFF;
+    private static final int MESSAGE_COLOR = 0xFFC9CDD6;
+    private static final int ACCENT_COLOR = 0xFF3D8BFF;
+    private static final int ACCENT_PRESSED_COLOR = 0xFF2A6FD6;
+    private static final int SECONDARY_PRESSED_COLOR = 0x33FFFFFF;
+    private static final float CARD_RADIUS_DP = 16f;
+    private static final float BUTTON_RADIUS_DP = 10f;
+    private static final int STATE_PRESSED = 0x010100a7;
 
     private CharSequence mTitle;
     private CharSequence mMessage;
@@ -195,19 +210,32 @@ public class AlertDialog extends Dialog implements DialogInterface
     protected void onCreate(Bundle savedInstanceState)
     {
         super.onCreate(savedInstanceState);
+        if (runtime.Settings.tracing("views"))
+        {
+            android.util.Log.i("AlertDialog", "title=" + mTitle + " message=" + mMessage);
+        }
 
         Context context = getContext();
         int padding = pixels(PADDING_DP);
+        getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+
+        GradientDrawable card = new GradientDrawable();
+        card.setColor(CARD_COLOR);
+        card.setCornerRadius(pixels(CARD_RADIUS_DP));
+        card.setStroke(Math.max(1, pixels(1)), CARD_STROKE_COLOR);
 
         LinearLayout panel = new LinearLayout(context);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(padding, padding, padding, pixels(BUTTON_GAP_DP));
+        panel.setBackgroundDrawable(card);
+        panel.setPadding(padding, padding, padding, pixels(BUTTON_GAP_DP * 2));
 
         if (mTitle != null && mTitle.length() > 0)
         {
             mTitleView = new TextView(context);
             mTitleView.setText(mTitle);
             mTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, TITLE_SIZE_SP);
+            mTitleView.setTextColor(TITLE_COLOR);
+            mTitleView.setTypeface(Typeface.DEFAULT_BOLD);
             mTitleView.setPadding(0, 0, 0, pixels(BUTTON_GAP_DP * 2));
             panel.addView(mTitleView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -218,6 +246,8 @@ public class AlertDialog extends Dialog implements DialogInterface
             mMessageView = new TextView(context);
             mMessageView.setText(mMessage);
             mMessageView.setTextSize(TypedValue.COMPLEX_UNIT_SP, MESSAGE_SIZE_SP);
+            mMessageView.setTextColor(MESSAGE_COLOR);
+            mMessageView.setLineSpacing(0f, 1.15f);
             scroller.addView(mMessageView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             panel.addView(scroller, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -250,6 +280,22 @@ public class AlertDialog extends Dialog implements DialogInterface
 
             Button button = new Button(context);
             button.setText(mButtonText[index]);
+            button.setAllCaps(false);
+            button.setMinimumWidth(pixels(88));
+            button.setMinimumHeight(pixels(44));
+            button.setPadding(pixels(20), pixels(8), pixels(20), pixels(8));
+            button.setGravity(Gravity.CENTER);
+            button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+            if (which == BUTTON_POSITIVE)
+            {
+                button.setTextColor(Color.WHITE);
+                button.setBackgroundDrawable(buttonBackground(ACCENT_COLOR, ACCENT_PRESSED_COLOR));
+            }
+            else
+            {
+                button.setTextColor(MESSAGE_COLOR);
+                button.setBackgroundDrawable(buttonBackground(Color.TRANSPARENT, SECONDARY_PRESSED_COLOR));
+            }
 
             final DialogInterface.OnClickListener listener = mButtonListeners[index];
             button.setOnClickListener(new View.OnClickListener()
@@ -263,7 +309,12 @@ public class AlertDialog extends Dialog implements DialogInterface
             });
 
             mButtons[index] = button;
-            buttons.addView(button, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (anyButton)
+            {
+                buttonParams.leftMargin = pixels(BUTTON_GAP_DP);
+            }
+            buttons.addView(button, buttonParams);
             anyButton = true;
         }
 
@@ -275,6 +326,24 @@ public class AlertDialog extends Dialog implements DialogInterface
     public ListView getListView()
     {
         return mListView;
+    }
+
+    private Drawable buttonBackground(int normalColor, int pressedColor)
+    {
+        float radius = pixels(BUTTON_RADIUS_DP);
+
+        GradientDrawable pressed = new GradientDrawable();
+        pressed.setColor(pressedColor);
+        pressed.setCornerRadius(radius);
+
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(normalColor);
+        normal.setCornerRadius(radius);
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[] {STATE_PRESSED}, pressed);
+        states.addState(new int[0], normal);
+        return states;
     }
 
     private View buildList(final Context context)
@@ -308,6 +377,7 @@ public class AlertDialog extends Dialog implements DialogInterface
                 {
                     row = new TextView(context);
                     row.setTextSize(TypedValue.COMPLEX_UNIT_SP, MESSAGE_SIZE_SP);
+                    row.setTextColor(TITLE_COLOR);
                     row.setPadding(0, pixels(BUTTON_GAP_DP + 4), 0, pixels(BUTTON_GAP_DP + 4));
                 }
 

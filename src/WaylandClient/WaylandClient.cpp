@@ -1,5 +1,6 @@
 #include "WaylandClient/WaylandClient.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -12,7 +13,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <dlfcn.h>
+#include <mutex>
 #include <thread>
+#include <vector>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
@@ -171,9 +174,10 @@ static void HandlePointerMotion(void* data, wl_pointer*, uint32_t, wl_fixed_t x,
     QueueTouch(connection, TOUCH_ACTION_MOVE, POINTER_TOUCH_ID, connection->pointerX, connection->pointerY);
 }
 
-static void HandlePointerButton(void* data, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t state)
+static void HandlePointerButton(void* data, wl_pointer*, uint32_t serial, uint32_t, uint32_t button, uint32_t state)
 {
     WaylandClient::Connection* connection = (WaylandClient::Connection*)data;
+    connection->inputSerial = serial;
 
     if (InputTracingRequested()) fprintf(stderr, "[waylandclient] pointer button %u state %u\n", button, state);
 
@@ -232,9 +236,10 @@ static bool TouchIsForeign(const WaylandClient::Connection* connection, int32_t 
     return id >= 0 && id < WaylandClient::MAX_TRACKED_TOUCHES && (connection->foreignTouches & (1u << id)) != 0;
 }
 
-static void HandleTouchDown(void* data, wl_touch*, uint32_t, uint32_t, wl_surface* touched, int32_t id, wl_fixed_t x, wl_fixed_t y)
+static void HandleTouchDown(void* data, wl_touch*, uint32_t serial, uint32_t, wl_surface* touched, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
     WaylandClient::Connection* connection = (WaylandClient::Connection*)data;
+    connection->inputSerial = serial;
 
     if (id >= 0 && id < WaylandClient::MAX_TRACKED_TOUCHES)
     {
@@ -378,17 +383,24 @@ static void HandleKeyboardKeymap(void* data, wl_keyboard*, uint32_t format, int3
     connection->keyboardState = xkb_state_new(keymap);
 }
 
-static void HandleKeyboardEnter(void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*)
-{
-}
+static void SetClipboardFocus(WaylandClient::Connection* connection, bool focused);
 
-static void HandleKeyboardLeave(void*, wl_keyboard*, uint32_t, wl_surface*)
-{
-}
-
-static void HandleKeyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state)
+static void HandleKeyboardEnter(void* data, wl_keyboard*, uint32_t serial, wl_surface*, wl_array*)
 {
     WaylandClient::Connection* connection = (WaylandClient::Connection*)data;
+    connection->inputSerial = serial;
+    SetClipboardFocus(connection, true);
+}
+
+static void HandleKeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*)
+{
+    SetClipboardFocus((WaylandClient::Connection*)data, false);
+}
+
+static void HandleKeyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t, uint32_t key, uint32_t state)
+{
+    WaylandClient::Connection* connection = (WaylandClient::Connection*)data;
+    connection->inputSerial = serial;
 
     xkb_state* keyboardState = (xkb_state*)connection->keyboardState;
     if (!keyboardState) return;
@@ -425,6 +437,326 @@ static void HandleKeyboardRepeat(void*, wl_keyboard*, int32_t, int32_t)
 static const wl_keyboard_listener KEYBOARD_LISTENER = {
     HandleKeyboardKeymap, HandleKeyboardEnter, HandleKeyboardLeave, HandleKeyboardKey, HandleKeyboardModifiers, HandleKeyboardRepeat,
 };
+
+struct ClipboardState
+{
+    std::mutex lock;
+    wl_data_device* device = nullptr;
+    wl_data_offer* selection = nullptr;
+    wl_data_source* source = nullptr;
+    std::string sourceText;
+    bool focused = false;
+};
+
+struct OfferMimes
+{
+    std::vector<std::string> types;
+};
+
+static const char* const TEXT_MIME_TYPES[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"};
+
+static constexpr int CLIPBOARD_READ_TIMEOUT_MILLIS = 1000;
+static constexpr size_t CLIPBOARD_MAX_BYTES = 16u << 20;
+
+static void DestroyOffer(wl_data_offer* offer)
+{
+    if (!offer)
+    {
+        return;
+    }
+    delete (OfferMimes*)wl_data_offer_get_user_data(offer);
+    wl_data_offer_destroy(offer);
+}
+
+static void HandleOfferMime(void* data, wl_data_offer*, const char* mimeType)
+{
+    ((OfferMimes*)data)->types.emplace_back(mimeType);
+}
+
+static void HandleOfferSourceActions(void*, wl_data_offer*, uint32_t)
+{
+}
+
+static void HandleOfferAction(void*, wl_data_offer*, uint32_t)
+{
+}
+
+static const wl_data_offer_listener OFFER_LISTENER = {HandleOfferMime, HandleOfferSourceActions, HandleOfferAction};
+
+static void HandleDeviceDataOffer(void*, wl_data_device*, wl_data_offer* offer)
+{
+    wl_data_offer_add_listener(offer, &OFFER_LISTENER, new OfferMimes());
+}
+
+static void HandleDeviceEnter(void*, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer*)
+{
+}
+
+static void HandleDeviceLeave(void*, wl_data_device*)
+{
+}
+
+static void HandleDeviceMotion(void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t)
+{
+}
+
+static void HandleDeviceDrop(void*, wl_data_device*)
+{
+}
+
+static void HandleDeviceSelection(void* data, wl_data_device*, wl_data_offer* offer)
+{
+    ClipboardState* clipboard = (ClipboardState*)data;
+    std::lock_guard<std::mutex> guard(clipboard->lock);
+
+    if (clipboard->selection != offer)
+    {
+        DestroyOffer(clipboard->selection);
+    }
+    clipboard->selection = offer;
+}
+
+static const wl_data_device_listener DEVICE_LISTENER = {HandleDeviceDataOffer, HandleDeviceEnter, HandleDeviceLeave,
+                                                        HandleDeviceMotion,    HandleDeviceDrop,  HandleDeviceSelection};
+
+static void HandleSourceTarget(void*, wl_data_source*, const char*)
+{
+}
+
+static void HandleSourceSend(void* data, wl_data_source*, const char*, int32_t descriptor)
+{
+    ClipboardState* clipboard = (ClipboardState*)data;
+    std::string text;
+    {
+        std::lock_guard<std::mutex> guard(clipboard->lock);
+        text = clipboard->sourceText;
+    }
+
+    size_t written = 0;
+    while (written < text.size())
+    {
+        ssize_t sent = write(descriptor, text.data() + written, text.size() - written);
+        if (sent < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (sent <= 0)
+        {
+            break;
+        }
+        written += (size_t)sent;
+    }
+
+    close(descriptor);
+}
+
+static void HandleSourceCancelled(void* data, wl_data_source* source)
+{
+    ClipboardState* clipboard = (ClipboardState*)data;
+    std::lock_guard<std::mutex> guard(clipboard->lock);
+
+    if (clipboard->source == source)
+    {
+        clipboard->source = nullptr;
+        clipboard->sourceText.clear();
+    }
+
+    wl_data_source_destroy(source);
+}
+
+static void HandleSourceDropPerformed(void*, wl_data_source*)
+{
+}
+
+static void HandleSourceFinished(void*, wl_data_source*)
+{
+}
+
+static void HandleSourceAction(void*, wl_data_source*, uint32_t)
+{
+}
+
+static const wl_data_source_listener SOURCE_LISTENER = {HandleSourceTarget,        HandleSourceSend,     HandleSourceCancelled,
+                                                        HandleSourceDropPerformed, HandleSourceFinished, HandleSourceAction};
+
+static void SetClipboardFocus(WaylandClient::Connection* connection, bool focused)
+{
+    ClipboardState* clipboard = (ClipboardState*)connection->clipboard;
+    if (!clipboard)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(clipboard->lock);
+    clipboard->focused = focused;
+}
+
+static void OpenClipboard(WaylandClient::Connection* connection)
+{
+    if (connection->clipboard || !connection->dataDeviceManager || !connection->seat)
+    {
+        return;
+    }
+
+    ClipboardState* clipboard = new ClipboardState();
+    clipboard->device = wl_data_device_manager_get_data_device(connection->dataDeviceManager, connection->seat);
+    wl_data_device_add_listener(clipboard->device, &DEVICE_LISTENER, clipboard);
+    connection->clipboard = clipboard;
+}
+
+static void CloseClipboard(WaylandClient::Connection& connection)
+{
+    ClipboardState* clipboard = (ClipboardState*)connection.clipboard;
+    if (!clipboard)
+    {
+        return;
+    }
+
+    DestroyOffer(clipboard->selection);
+    if (clipboard->source)
+    {
+        wl_data_source_destroy(clipboard->source);
+    }
+    if (clipboard->device)
+    {
+        wl_data_device_destroy(clipboard->device);
+    }
+    delete clipboard;
+    connection.clipboard = nullptr;
+}
+
+bool WaylandClient::SetClipboardText(Connection& connection, const std::string& text)
+{
+    ClipboardState* clipboard = (ClipboardState*)connection.clipboard;
+    if (!clipboard)
+    {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(clipboard->lock);
+
+        wl_data_source* source = wl_data_device_manager_create_data_source(connection.dataDeviceManager);
+        for (const char* type : TEXT_MIME_TYPES)
+        {
+            wl_data_source_offer(source, type);
+        }
+        wl_data_source_add_listener(source, &SOURCE_LISTENER, clipboard);
+
+        if (clipboard->source)
+        {
+            wl_data_source_destroy(clipboard->source);
+        }
+        clipboard->source = source;
+        clipboard->sourceText = text;
+
+        wl_data_device_set_selection(clipboard->device, source, connection.inputSerial);
+    }
+
+    wl_display_flush(connection.display);
+    return true;
+}
+
+bool WaylandClient::ClearClipboard(Connection& connection)
+{
+    ClipboardState* clipboard = (ClipboardState*)connection.clipboard;
+    if (!clipboard)
+    {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(clipboard->lock);
+
+        if (clipboard->source)
+        {
+            wl_data_source_destroy(clipboard->source);
+        }
+        clipboard->source = nullptr;
+        clipboard->sourceText.clear();
+
+        wl_data_device_set_selection(clipboard->device, nullptr, connection.inputSerial);
+    }
+
+    wl_display_flush(connection.display);
+    return true;
+}
+
+bool WaylandClient::ClipboardText(Connection& connection, std::string& text)
+{
+    ClipboardState* clipboard = (ClipboardState*)connection.clipboard;
+    if (!clipboard)
+    {
+        return false;
+    }
+
+    int pipeDescriptors[2] = {-1, -1};
+    {
+        std::lock_guard<std::mutex> guard(clipboard->lock);
+
+        if (clipboard->source)
+        {
+            text = clipboard->sourceText;
+            return true;
+        }
+
+        if (!clipboard->selection || !clipboard->focused)
+        {
+            return false;
+        }
+
+        const std::vector<std::string>& offered = ((OfferMimes*)wl_data_offer_get_user_data(clipboard->selection))->types;
+        const char* chosen = nullptr;
+        for (const char* type : TEXT_MIME_TYPES)
+        {
+            if (!chosen && std::find(offered.begin(), offered.end(), type) != offered.end())
+            {
+                chosen = type;
+            }
+        }
+
+        if (!chosen || pipe2(pipeDescriptors, O_CLOEXEC) != 0)
+        {
+            return false;
+        }
+        wl_data_offer_receive(clipboard->selection, chosen, pipeDescriptors[1]);
+    }
+
+    close(pipeDescriptors[1]);
+    wl_display_flush(connection.display);
+
+    text.clear();
+    char chunk[4096];
+    bool complete = false;
+
+    while (text.size() < CLIPBOARD_MAX_BYTES)
+    {
+        pollfd readable = {pipeDescriptors[0], POLLIN, 0};
+        if (poll(&readable, 1, CLIPBOARD_READ_TIMEOUT_MILLIS) <= 0)
+        {
+            break;
+        }
+
+        ssize_t got = read(pipeDescriptors[0], chunk, sizeof(chunk));
+        if (got < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (got <= 0)
+        {
+            complete = got == 0;
+            break;
+        }
+        text.append(chunk, (size_t)got);
+    }
+
+    close(pipeDescriptors[0]);
+    if (!complete)
+    {
+        fprintf(stderr, "[waylandclient] the clipboard owner did not finish sending its text\n");
+    }
+    return complete;
+}
 
 static void HandleSeatCapabilities(void* data, wl_seat* seat, uint32_t capabilities)
 {
@@ -489,11 +821,13 @@ static bool DecorationRequested()
     return requested;
 }
 
+#if defined(RUNTIME_HAVE_LIBDECOR)
 static bool FramesWanted()
 {
     const char* setting = Settings::Lookup(WaylandClient::FRAMES_SETTING);
     return setting == nullptr || strcmp(setting, "0") != 0;
 }
+#endif
 
 static void HandleDecorationConfigure(void* data, zxdg_toplevel_decoration_v1*, uint32_t mode)
 {
@@ -717,6 +1051,12 @@ static void HandleRegistryGlobal(void* data, wl_registry* registry, uint32_t nam
         return;
     }
 
+    if (strcmp(interface, wl_subcompositor_interface.name) == 0)
+    {
+        connection->subcompositor = static_cast<wl_subcompositor*>(wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
+        return;
+    }
+
     if (strcmp(interface, wl_output_interface.name) == 0)
     {
         if (connection->output != nullptr) return;
@@ -754,6 +1094,15 @@ static void HandleRegistryGlobal(void* data, wl_registry* registry, uint32_t nam
         uint32_t bound = version < 5 ? version : 5;
         connection->seat = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, bound));
         wl_seat_add_listener(connection->seat, &SEAT_LISTENER, connection);
+        OpenClipboard(connection);
+        return;
+    }
+
+    if (strcmp(interface, wl_data_device_manager_interface.name) == 0)
+    {
+        connection->dataDeviceManager = static_cast<wl_data_device_manager*>(
+            wl_registry_bind(registry, name, &wl_data_device_manager_interface, std::min(version, 3u)));
+        OpenClipboard(connection);
         return;
     }
 
@@ -827,6 +1176,7 @@ static void HandleToplevelConfigure(void* data, xdg_toplevel*, int32_t width, in
 
     bool fullscreen = false;
     bool maximized = false;
+    surface->interactiveResize = false;
 
     if (states)
     {
@@ -837,6 +1187,10 @@ static void HandleToplevelConfigure(void* data, xdg_toplevel*, int32_t width, in
         {
             if (cursor[index] == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen = true;
             if (cursor[index] == XDG_TOPLEVEL_STATE_MAXIMIZED) maximized = true;
+            if (cursor[index] == XDG_TOPLEVEL_STATE_RESIZING)
+            {
+                surface->interactiveResize = true;
+            }
         }
     }
 
@@ -1059,7 +1413,8 @@ static bool OpenFrames(WaylandClient::Connection& connection)
     return connection.frames != nullptr;
 }
 
-static bool DecorateWithFrames(WaylandClient::Connection& connection, WaylandClient::Surface& surface, const char* title)
+static bool DecorateWithFrames(WaylandClient::Connection& connection, WaylandClient::Surface& surface, const char* title,
+                               const char* applicationId)
 {
     if (!OpenFrames(connection)) return false;
 
@@ -1067,7 +1422,7 @@ static bool DecorateWithFrames(WaylandClient::Connection& connection, WaylandCli
     if (!surface.frame) return false;
 
     gFrames.setTitle(surface.frame, title ? title : WaylandClient::DEFAULT_TITLE);
-    gFrames.setApplicationId(surface.frame, WaylandClient::DEFAULT_APPLICATION_ID);
+    gFrames.setApplicationId(surface.frame, applicationId);
 
     if (FullscreenRequested())
     {
@@ -1254,9 +1609,18 @@ WaylandClient::Result WaylandClient::Connect(Connection& connection)
 
 void WaylandClient::Disconnect(Connection& connection)
 {
+    if (connection.subcompositor)
+    {
+        wl_subcompositor_destroy(connection.subcompositor);
+    }
     if (connection.pointer) wl_pointer_destroy(connection.pointer);
     if (connection.keyboard) wl_keyboard_destroy(connection.keyboard);
     if (connection.touch) wl_touch_destroy(connection.touch);
+    CloseClipboard(connection);
+    if (connection.dataDeviceManager)
+    {
+        wl_data_device_manager_destroy(connection.dataDeviceManager);
+    }
     if (connection.seat) wl_seat_destroy(connection.seat);
     if (connection.keyboardState) xkb_state_unref((xkb_state*)connection.keyboardState);
     if (connection.keyboardMap) xkb_keymap_unref((xkb_keymap*)connection.keyboardMap);
@@ -1461,9 +1825,20 @@ bool WaylandClient::ConsumeResize(Surface& surface, uint32_t& width, uint32_t& h
     return true;
 }
 
-static WaylandClient::Result CreateToplevel(WaylandClient::Connection& connection, uint32_t width, uint32_t height, const char* title,
-                                            bool hosted, WaylandClient::Surface& surface)
+static std::string ApplicationIdFor(const char* packageName)
 {
+    if (!packageName || packageName[0] == '\0')
+    {
+        return WaylandClient::DEFAULT_APPLICATION_ID;
+    }
+    return std::string(WaylandClient::DEFAULT_APPLICATION_ID) + "." + packageName;
+}
+
+static WaylandClient::Result CreateToplevel(WaylandClient::Connection& connection, uint32_t width, uint32_t height, const char* title,
+                                            bool hosted, WaylandClient::Surface& surface, const char* packageName)
+{
+    const std::string applicationId = ApplicationIdFor(packageName);
+
     using WaylandClient::Result;
 
     if (!connection.display) return Result::NotConnected;
@@ -1485,7 +1860,7 @@ static WaylandClient::Result CreateToplevel(WaylandClient::Connection& connectio
     connection.contentSurface = surface.surface;
 
 #if defined(RUNTIME_HAVE_LIBDECOR)
-    if (hosted && DecorationRequested() && FramesWanted() && DecorateWithFrames(connection, surface, title))
+    if (hosted && DecorationRequested() && FramesWanted() && DecorateWithFrames(connection, surface, title, applicationId.c_str()))
     {
         if (surface.configured) return Result::Ok;
 
@@ -1504,7 +1879,7 @@ static WaylandClient::Result CreateToplevel(WaylandClient::Connection& connectio
     surface.toplevel = xdg_surface_get_toplevel(surface.shellSurface);
     xdg_toplevel_add_listener(surface.toplevel, &TOPLEVEL_LISTENER, &surface);
     xdg_toplevel_set_title(surface.toplevel, title ? title : WaylandClient::DEFAULT_TITLE);
-    xdg_toplevel_set_app_id(surface.toplevel, WaylandClient::DEFAULT_APPLICATION_ID);
+    xdg_toplevel_set_app_id(surface.toplevel, applicationId.c_str());
 
     if (DecorationRequested() && connection.decorations)
     {
@@ -1533,15 +1908,16 @@ static WaylandClient::Result CreateToplevel(WaylandClient::Connection& connectio
     return Result::Ok;
 }
 
-WaylandClient::Result WaylandClient::CreateSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface)
+WaylandClient::Result WaylandClient::CreateSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface,
+                                                   const char* packageName)
 {
-    return CreateToplevel(connection, width, height, title, false, surface);
+    return CreateToplevel(connection, width, height, title, false, surface, packageName);
 }
 
 WaylandClient::Result WaylandClient::CreateHostedSurface(Connection& connection, uint32_t width, uint32_t height, const char* title,
-                                                         Surface& surface)
+                                                         Surface& surface, const char* packageName)
 {
-    return CreateToplevel(connection, width, height, title, true, surface);
+    return CreateToplevel(connection, width, height, title, true, surface, packageName);
 }
 
 WaylandClient::Result WaylandClient::SetTitle(Surface& surface, const char* title)
@@ -1719,6 +2095,46 @@ WaylandClient::Result WaylandClient::PresentExternal(Connection& connection, Sur
     return Flush(connection);
 }
 
+WaylandClient::Result WaylandClient::HideSurface(Connection& connection, Surface& surface)
+{
+    if (!connection.display)
+    {
+        return Result::NotConnected;
+    }
+    if (!surface.surface)
+    {
+        return Result::InvalidGeometry;
+    }
+
+    wl_surface_attach(surface.surface, nullptr, 0, 0);
+    wl_surface_commit(surface.surface);
+    return Flush(connection);
+}
+
+WaylandClient::Result WaylandClient::CreateOverlay(Connection& connection, Surface& parent, Surface& overlay)
+{
+    if (!connection.subcompositor || !parent.surface)
+    {
+        return Result::NoCompositor;
+    }
+
+    Result allocated = AllocateBufferPool(connection, overlay, parent.width, parent.height);
+    if (allocated != Result::Ok)
+    {
+        return allocated;
+    }
+
+    overlay.surface = wl_compositor_create_surface(connection.compositor);
+    overlay.subsurface = wl_subcompositor_get_subsurface(connection.subcompositor, overlay.surface, parent.surface);
+    wl_subsurface_set_desync(overlay.subsurface);
+
+    wl_region* empty = wl_compositor_create_region(connection.compositor);
+    wl_surface_set_input_region(overlay.surface, empty);
+    wl_region_destroy(empty);
+    wl_surface_commit(parent.surface);
+    return Result::Ok;
+}
+
 void WaylandClient::DestroySurface(Surface& surface)
 {
     for (int slot = 0; slot < MAX_RETIRED_POOLS; ++slot)
@@ -1750,6 +2166,10 @@ void WaylandClient::DestroySurface(Surface& surface)
     if (surface.decoration) zxdg_toplevel_decoration_v1_destroy(surface.decoration);
     if (surface.toplevel) xdg_toplevel_destroy(surface.toplevel);
     if (surface.shellSurface) xdg_surface_destroy(surface.shellSurface);
+    if (surface.subsurface)
+    {
+        wl_subsurface_destroy(surface.subsurface);
+    }
     if (surface.surface) wl_surface_destroy(surface.surface);
 
     surface = Surface{};
@@ -1843,6 +2263,19 @@ WaylandClient::Result WaylandClient::DispatchPending(Connection& connection)
     }
 
     return wl_display_dispatch_pending(connection.display) < 0 ? Result::DispatchFailed : Result::Ok;
+}
+
+WaylandClient::Result WaylandClient::DispatchQueued(Connection& connection)
+{
+    if (!connection.display)
+    {
+        return Result::NotConnected;
+    }
+    if (wl_display_dispatch_pending(connection.display) < 0)
+    {
+        return Result::DispatchFailed;
+    }
+    return Result::Ok;
 }
 
 WaylandClient::Result WaylandClient::Flush(Connection& connection)

@@ -241,12 +241,27 @@ const std::string& HostBridge::MemoryDescription()
     return memory;
 }
 
+static HostBridge::MapsProvider mapsProvider = nullptr;
+static void* mapsContext = nullptr;
+
+void HostBridge::SetMapsProvider(MapsProvider provider, void* context)
+{
+    mapsContext = context;
+    mapsProvider = provider;
+}
+
 static const std::string* SyntheticSystemFile(const char* path)
 {
     if (!path) return nullptr;
 
     if (strcmp(path, "/proc/cpuinfo") == 0) return &HostBridge::ProcessorDescription();
     if (strcmp(path, "/proc/meminfo") == 0) return &HostBridge::MemoryDescription();
+    if (mapsProvider && (strcmp(path, "/proc/self/maps") == 0 || strcmp(path, "/proc/thread-self/maps") == 0))
+    {
+        thread_local std::string maps;
+        maps = mapsProvider(mapsContext);
+        return &maps;
+    }
 
     return nullptr;
 }
@@ -390,19 +405,27 @@ int32_t HostBridge::AllocatePosixAligned(void** out, uint64_t alignment, uint64_
     return posix_memalign(out, (size_t)alignment, (size_t)size);
 }
 
+static void InvalidateGuestCode(uint64_t address, uint64_t length);
+
 void* HostBridge::CopyBytes(void* destination, const void* source, uint64_t count)
 {
-    return memcpy(destination, source, (size_t)count);
+    memcpy(destination, source, (size_t)count);
+    InvalidateGuestCode((uint64_t)destination, count);
+    return destination;
 }
 
 void* HostBridge::MoveBytes(void* destination, const void* source, uint64_t count)
 {
-    return memmove(destination, source, (size_t)count);
+    memmove(destination, source, (size_t)count);
+    InvalidateGuestCode((uint64_t)destination, count);
+    return destination;
 }
 
 void* HostBridge::FillBytes(void* destination, int32_t value, uint64_t count)
 {
-    return memset(destination, value, (size_t)count);
+    memset(destination, value, (size_t)count);
+    InvalidateGuestCode((uint64_t)destination, count);
+    return destination;
 }
 
 int32_t HostBridge::CompareBytes(const void* left, const void* right, uint64_t count)
@@ -1448,6 +1471,11 @@ int32_t HostBridge::RenamePath(const char* from, const char* to)
     return rename(GuestPath(from), GuestPath(to));
 }
 
+int32_t HostBridge::CreateFifo(const char* path, int32_t mode)
+{
+    return mkfifo(GuestPath(path), (mode_t)mode);
+}
+
 int32_t HostBridge::CreateDirectory(const char* path, int32_t mode)
 {
     return mkdir(GuestPath(path), (mode_t)mode);
@@ -1461,6 +1489,11 @@ int32_t HostBridge::RemoveDirectory(const char* path)
 void* HostBridge::OpenDirectory(const char* path)
 {
     return (void*)opendir(GuestPath(path));
+}
+
+int32_t HostBridge::DirectoryDescriptor(void* directory)
+{
+    return dirfd((DIR*)directory);
 }
 
 void* HostBridge::ReadDirectory(void* directory)
@@ -1481,6 +1514,11 @@ int32_t HostBridge::TruncatePath(const char* path, int64_t length)
 int32_t HostBridge::TruncateDescriptor(int32_t descriptor, int64_t length)
 {
     return ftruncate(descriptor, (off_t)length);
+}
+
+int32_t HostBridge::AllocateDescriptorSpace(int32_t descriptor, int64_t offset, int64_t length)
+{
+    return posix_fallocate(descriptor, (off_t)offset, (off_t)length);
 }
 
 int32_t HostBridge::ChangeMode(const char* path, int32_t mode)
@@ -1658,7 +1696,21 @@ static FILE* AsStream(void* stream)
 void* HostBridge::OpenStream(const char* path, const char* mode)
 {
     const std::string* synthetic = SyntheticSystemFile(path);
-    if (synthetic) return (void*)fmemopen((void*)synthetic->data(), synthetic->size(), "r");
+    if (synthetic)
+    {
+        int descriptor = OpenSyntheticDescriptor(*synthetic);
+        if (descriptor < 0)
+        {
+            return nullptr;
+        }
+
+        FILE* stream = fdopen(descriptor, "r");
+        if (!stream)
+        {
+            close(descriptor);
+        }
+        return stream;
+    }
 
     return (void*)fopen(GuestPath(path), mode);
 }
@@ -2196,6 +2248,11 @@ int32_t HostBridge::AddressFromTextInto(int32_t family, const char* text, void* 
 uint32_t HostBridge::InterfaceIndex(const char* name)
 {
     return if_nametoindex(name);
+}
+
+char* HostBridge::InterfaceName(uint32_t index, char* name)
+{
+    return if_indextoname(index, name);
 }
 
 int32_t HostBridge::DecompressInitialize(void* stream, int32_t windowBits, const char* version, int32_t size)

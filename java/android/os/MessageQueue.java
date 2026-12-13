@@ -135,6 +135,16 @@ public final class MessageQueue
 
     Message next()
     {
+        runtime.Poller readyPoller;
+        synchronized (this)
+        {
+            readyPoller = mPoller;
+        }
+        if (readyPoller != null)
+        {
+            readyPoller.poll(0);
+        }
+
         boolean idleHandlersRan = false;
 
         for (;;)

@@ -64,46 +64,93 @@ public class ConnectivityManager
         void onNetworkActive();
     }
 
+    private static final Network HOST_NETWORK = new Network(1);
+
     public NetworkInfo getActiveNetworkInfo()
     {
-        return null;
+        if (getActiveNetwork() == null)
+        {
+            return null;
+        }
+        NetworkInfo info = new NetworkInfo(TYPE_WIFI, 0, "WIFI", "");
+        info.setIsAvailable(true);
+        info.setDetailedState(NetworkInfo.DetailedState.CONNECTED, null, null);
+        return info;
     }
 
     public Network getActiveNetwork()
     {
+        if (runtime.Settings.enabled("network"))
+        {
+            return HOST_NETWORK;
+        }
         return null;
     }
 
     public Network[] getAllNetworks()
     {
-        return new Network[0];
+        Network active = getActiveNetwork();
+        if (active == null)
+        {
+            return new Network[0];
+        }
+        return new Network[] {active};
     }
 
     @Deprecated
     public NetworkInfo[] getAllNetworkInfo()
     {
-        return new NetworkInfo[0];
+        NetworkInfo active = getActiveNetworkInfo();
+        if (active == null)
+        {
+            return new NetworkInfo[0];
+        }
+        return new NetworkInfo[] {active};
     }
 
     @Deprecated
     public NetworkInfo getNetworkInfo(int networkType)
     {
+        if (networkType == TYPE_WIFI)
+        {
+            return getActiveNetworkInfo();
+        }
         return null;
     }
 
     public NetworkInfo getNetworkInfo(Network network)
     {
+        if (HOST_NETWORK.equals(network))
+        {
+            return getActiveNetworkInfo();
+        }
         return null;
     }
 
     public NetworkCapabilities getNetworkCapabilities(Network network)
     {
-        return null;
+        if (getActiveNetwork() == null || !HOST_NETWORK.equals(network))
+        {
+            return null;
+        }
+        return new NetworkCapabilities()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND);
     }
 
     public LinkProperties getLinkProperties(Network network)
     {
-        return null;
+        if (getNetworkCapabilities(network) == null)
+        {
+            return null;
+        }
+        return new LinkProperties();
     }
 
     @Deprecated
@@ -141,7 +188,7 @@ public class ConnectivityManager
 
     public boolean isDefaultNetworkActive()
     {
-        return false;
+        return getActiveNetwork() != null;
     }
 
     public void addDefaultNetworkActiveListener(OnNetworkActiveListener listener)
@@ -330,10 +377,34 @@ public class ConnectivityManager
         {
             if (mCallbacks.containsKey(networkCallback)) throw new IllegalArgumentException("NetworkCallback was already registered");
 
-            Runnable timeout = null;
-            if (timeoutMs > 0)
+            Network active = getActiveNetwork();
+            NetworkCapabilities capabilities = getNetworkCapabilities(active);
+            boolean available = active != null && (request == null || request.canBeSatisfiedBy(capabilities));
+            Handler target = handler;
+            if (target == null)
             {
-                final Handler target = handler == null ? mainHandler() : handler;
+                target = mainHandler();
+            }
+
+            Runnable timeout = null;
+            if (available)
+            {
+                target.post(() -> {
+                    synchronized (mCallbacks)
+                    {
+                        if (!mCallbacks.containsKey(networkCallback))
+                        {
+                            return;
+                        }
+                    }
+                    networkCallback.onAvailable(active);
+                    networkCallback.onCapabilitiesChanged(active, capabilities);
+                    networkCallback.onLinkPropertiesChanged(active, getLinkProperties(active));
+                    networkCallback.onBlockedStatusChanged(active, false);
+                });
+            }
+            else if (timeoutMs > 0)
+            {
                 timeout = new Runnable()
                 {
                     @Override

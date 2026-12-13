@@ -1124,7 +1124,7 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         return Arm64Decoder::Result::Ok;
     }
 
-    if ((encoding & 0xdf80f400u) == 0x5f809000u)
+    if ((encoding & 0xdf80f400u) == 0x5f809000u || (encoding & 0xdf80b400u) == 0x5f801000u)
     {
         bool doubleLanes = ((encoding >> 22) & 1) != 0;
         uint32_t high = (encoding >> 11) & 1;
@@ -1150,11 +1150,29 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         Ir::Value chosen = extract.result;
 
         Ir::Value left = EmitReadVector(function, block, address, rn, scalarType);
+        uint32_t opcode = (encoding >> 12) & 0xf;
+        bool accumulates = opcode != 9;
+        Ir::Opcode productOpcode = Ir::Opcode::FloatMultiply;
+        Ir::Value accumulator{};
+        if (accumulates)
+        {
+            productOpcode = Ir::Opcode::FloatMultiplyAdd;
+            accumulator = EmitReadVector(function, block, address, rd, scalarType);
+        }
 
-        Ir::Instruction& product = Append(block, Ir::Opcode::FloatMultiply, address, scalarType);
+        Ir::Instruction& product = Append(block, productOpcode, address, scalarType);
         product.operands[0] = left;
         product.operands[1] = chosen;
         product.operandCount = 2;
+        if (accumulates)
+        {
+            product.operands[2] = accumulator;
+            product.operandCount = 3;
+            if (opcode == 5)
+            {
+                product.immediate = 1;
+            }
+        }
         product.operandType = scalarType;
         product.updatesFloatingPointStatus = true;
         product.result = Ir::MakeValue(AllocateValue(function), scalarType);
@@ -1370,6 +1388,94 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
 
         Ir::LaneWidth narrowWidth = LaneWidthFor(sizeIndex);
         int narrowBytes = Ir::LaneSizeInBytes(narrowWidth);
+
+        if (opcode == 0x1c || opcode == 0x1f)
+        {
+            if (sizeIndex < 2)
+            {
+                return Arm64Decoder::Result::Unimplemented;
+            }
+            if (sizeIndex == 3 && !wide)
+            {
+                return Arm64Decoder::Result::Unallocated;
+            }
+
+            bool toFixed = opcode == 0x1f;
+            uint32_t fractionBits = (2u * elementBits) - encoded;
+
+            Ir::LaneWidth laneWidth = Ir::LaneWidth::Word;
+            uint64_t exponentBias = 127;
+            uint32_t exponentShift = 23;
+            if (sizeIndex == 3)
+            {
+                laneWidth = Ir::LaneWidth::Double;
+                exponentBias = 1023;
+                exponentShift = 52;
+            }
+
+            uint32_t vectorBytes = 8;
+            if (wide)
+            {
+                vectorBytes = 16;
+            }
+            uint8_t lanes = (uint8_t)(vectorBytes / Ir::LaneSizeInBytes(laneWidth));
+
+            uint64_t exponent = exponentBias - fractionBits;
+            uint64_t conversion = 1;
+            if (toFixed)
+            {
+                exponent = exponentBias + fractionBits;
+                conversion = 0;
+            }
+            if (!unsignedForm)
+            {
+                conversion += 2;
+            }
+
+            Ir::Value scaleConstant = EmitConstant(function, block, address, exponent << exponentShift, Ir::ValueType::Int64);
+
+            Ir::Instruction& scaleVector = Append(block, Ir::Opcode::VectorDuplicate, address, vectorType);
+            scaleVector.operands[0] = scaleConstant;
+            scaleVector.operandCount = 1;
+            scaleVector.laneWidth = laneWidth;
+            scaleVector.laneCount = lanes;
+            scaleVector.result = Ir::MakeValue(AllocateValue(function), vectorType);
+            Ir::Value scales = scaleVector.result;
+
+            auto emitScale = [&](Ir::Value value)
+            {
+                Ir::Instruction& scaled = Append(block, Ir::Opcode::VectorFloatMultiply, address, vectorType);
+                scaled.operands[0] = value;
+                scaled.operands[1] = scales;
+                scaled.operandCount = 2;
+                scaled.laneWidth = laneWidth;
+                scaled.laneCount = lanes;
+                scaled.result = Ir::MakeValue(AllocateValue(function), vectorType);
+                return scaled.result;
+            };
+
+            Ir::Value input = EmitReadVector(function, block, address, rn, vectorType);
+            if (toFixed)
+            {
+                input = emitScale(input);
+            }
+
+            Ir::Instruction& converted = Append(block, Ir::Opcode::VectorConvertFloat, address, vectorType);
+            converted.operands[0] = input;
+            converted.operandCount = 1;
+            converted.laneWidth = laneWidth;
+            converted.laneCount = lanes;
+            converted.immediate = conversion;
+            converted.result = Ir::MakeValue(AllocateValue(function), vectorType);
+            Ir::Value produced = converted.result;
+
+            if (!toFixed)
+            {
+                produced = emitScale(produced);
+            }
+            EmitWriteVector(block, address, rd, produced, vectorType);
+            return Arm64Decoder::Result::Ok;
+        }
 
         if (opcode == 0x14)
         {
@@ -2885,6 +2991,32 @@ static Arm64Decoder::Result DecodeFloatingPoint(Ir::Function& function, Ir::Bloc
     if ((family != 0x1e && family != 0x1f) || ((encoding >> 30) & 1) != 0 || ((encoding >> 29) & 1) != 0)
     {
         return DecodeVectorDataProcessing(function, block, encoding, address);
+    }
+    if ((encoding & 0xfffffc00u) == 0x9eae0000u)
+    {
+        Ir::Value source = EmitReadVector(function, block, address, rn, Ir::ValueType::Vector128);
+        auto& extract = Append(block, Ir::Opcode::VectorExtractLane, address, Ir::ValueType::Vector128);
+        extract.operands[0] = source;
+        extract.operandCount = 1;
+        extract.laneWidth = Ir::LaneWidth::Double;
+        extract.laneIndex = 1;
+        extract.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int64);
+        EmitWriteGeneral(block, address, rd, extract.result, Ir::ValueType::Int64, false);
+        return Arm64Decoder::Result::Ok;
+    }
+    if ((encoding & 0xfffffc00u) == 0x9eaf0000u)
+    {
+        Ir::Value source = EmitReadGeneral(function, block, address, rn, Ir::ValueType::Int64, false);
+        Ir::Value previous = EmitReadVector(function, block, address, rd, Ir::ValueType::Vector128);
+        auto& insert = Append(block, Ir::Opcode::VectorInsertLane, address, Ir::ValueType::Vector128);
+        insert.operands[0] = previous;
+        insert.operands[1] = source;
+        insert.operandCount = 2;
+        insert.laneWidth = Ir::LaneWidth::Double;
+        insert.laneIndex = 1;
+        insert.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Vector128);
+        EmitWriteVector(block, address, rd, insert.result, Ir::ValueType::Vector128);
+        return Arm64Decoder::Result::Ok;
     }
     if (type == 2) return Arm64Decoder::Result::Unallocated;
     if (type == 3) return Arm64Decoder::Result::Unimplemented;

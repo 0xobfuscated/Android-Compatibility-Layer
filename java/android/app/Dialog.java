@@ -148,6 +148,10 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
         mWindow.getDecorView().setMinimumWidth(Math.round(minimumWidth));
 
         TypedValue background = themeValue("windowBackground");
+        if (background != null && background.type >= TypedValue.TYPE_FIRST_COLOR_INT && background.type <= TypedValue.TYPE_LAST_COLOR_INT)
+        {
+            mWindow.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(background.data));
+        }
         if (background != null && background.resourceId != 0)
         {
             try

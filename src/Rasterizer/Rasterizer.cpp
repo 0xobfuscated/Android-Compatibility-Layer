@@ -29,8 +29,7 @@ Rasterizer::Rect Rasterizer::Intersect(const Rect& first, const Rect& second)
 
 Rasterizer::Result Rasterizer::CreateSurface(uint32_t width, uint32_t height, Surface& surface)
 {
-    if (width < 1 || height < 1) return Result::InvalidGeometry;
-    if (width > MAX_DIMENSION || height > MAX_DIMENSION) return Result::InvalidGeometry;
+    if (!FitsSurface(width, height)) return Result::InvalidGeometry;
 
     uint32_t stride = width * BYTES_PER_PIXEL;
     size_t sizeBytes = static_cast<size_t>(stride) * height;
@@ -49,8 +48,7 @@ Rasterizer::Result Rasterizer::CreateSurface(uint32_t width, uint32_t height, Su
 Rasterizer::Result Rasterizer::WrapSurface(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, Surface& surface)
 {
     if (!pixels) return Result::InvalidSurface;
-    if (width < 1 || height < 1) return Result::InvalidGeometry;
-    if (width > MAX_DIMENSION || height > MAX_DIMENSION) return Result::InvalidGeometry;
+    if (!FitsSurface(width, height)) return Result::InvalidGeometry;
     if (stride < width * BYTES_PER_PIXEL) return Result::InvalidGeometry;
 
     surface.pixels = pixels;

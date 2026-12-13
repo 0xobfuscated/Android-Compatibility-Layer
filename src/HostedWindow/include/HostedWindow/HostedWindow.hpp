@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -109,7 +110,8 @@ namespace HostedWindow
     void Close(Session& session);
 
     Result AcquireBuffer(Session& session, Buffer*& buffer, uint32_t& index);
-    Result Present(Session& session, uint32_t index, uint64_t frameTimeNanos);
+    Result Present(Session& session, uint32_t index, uint64_t frameTimeNanos,
+                   ControlChannel::FrameLayer layer = ControlChannel::FrameLayer::Guest);
     Result RequestFrame(Session& session);
     Result Resize(Session& session, uint32_t width, uint32_t height);
 
@@ -131,6 +133,10 @@ namespace HostedWindow
 
     Result SetFullscreen(Session& session, bool fullscreen);
     Result SetTitle(Session& session, const char* title);
+
+    bool SetClipboardText(Session& session, const std::string& text);
+    bool ClearClipboard(Session& session);
+    bool ClipboardText(Session& session, std::string& text);
     void ReportGuestPresents(Session& session);
     bool RequestLaunch(Session& session, const char* packageName);
     void SendExit(Session& session, int32_t status);

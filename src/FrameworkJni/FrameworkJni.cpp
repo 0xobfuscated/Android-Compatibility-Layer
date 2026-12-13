@@ -972,8 +972,16 @@ static jboolean WindowIsCloseRequested(JNIEnv*, jclass, jlong handle)
 static void WindowSetGuestPresents(JNIEnv*, jclass, jlong handle, jboolean guestPresents)
 {
     WindowBridge::Session* session = SessionFrom(handle);
-    if (!session || !guestPresents) return;
-    if (!session->isHosted) return;
+    if (!session)
+    {
+        return;
+    }
+
+    WindowBridge::SetGuestPresents(*session, guestPresents);
+    if (!guestPresents || !session->isHosted)
+    {
+        return;
+    }
 
     HostedWindow::ReportGuestPresents(session->hosted);
 }
@@ -1035,6 +1043,41 @@ static jboolean WindowDisplayMode(JNIEnv* env, jclass, jlong handle, jintArray m
     return JNI_TRUE;
 }
 
+static jboolean WindowSetClipboard(JNIEnv* env, jclass, jlong handle, jbyteArray utf8)
+{
+    WindowBridge::Session* session = SessionFrom(handle);
+    if (!session)
+    {
+        return JNI_FALSE;
+    }
+    if (!utf8)
+    {
+        return WindowBridge::ClearClipboard(*session);
+    }
+
+    std::string text((size_t)env->GetArrayLength(utf8), '\0');
+    env->GetByteArrayRegion(utf8, 0, (jsize)text.size(), reinterpret_cast<jbyte*>(&text[0]));
+
+    return WindowBridge::SetClipboardText(*session, text);
+}
+
+static jbyteArray WindowClipboard(JNIEnv* env, jclass, jlong handle)
+{
+    WindowBridge::Session* session = SessionFrom(handle);
+    std::string text;
+    if (!session || !WindowBridge::ClipboardText(*session, text))
+    {
+        return nullptr;
+    }
+
+    jbyteArray bytes = env->NewByteArray((jsize)text.size());
+    if (bytes)
+    {
+        env->SetByteArrayRegion(bytes, 0, (jsize)text.size(), reinterpret_cast<const jbyte*>(text.data()));
+    }
+    return bytes;
+}
+
 static const JNINativeMethod WINDOW_METHODS[] = {
     {"nativeOpen", "(IILjava/lang/String;)J", reinterpret_cast<void*>(&WindowOpen)},
     {"nativeDisplayMode", "(J[I)Z", reinterpret_cast<void*>(&WindowDisplayMode)},
@@ -1051,6 +1094,8 @@ static const JNINativeMethod WINDOW_METHODS[] = {
     {"nativeNextInputEvent", "(J[J)Z", reinterpret_cast<void*>(&WindowNextInputEvent)},
     {"nativeLastFrameTimeNanos", "(J)J", reinterpret_cast<void*>(&WindowLastFrameTimeNanos)},
     {"nativeIsCloseRequested", "(J)Z", reinterpret_cast<void*>(&WindowIsCloseRequested)},
+    {"nativeSetClipboard", "(J[B)Z", reinterpret_cast<void*>(&WindowSetClipboard)},
+    {"nativeClipboard", "(J)[B", reinterpret_cast<void*>(&WindowClipboard)},
 };
 
 static void StrictUnimplemented(JNIEnv* env, jclass, jstring method)

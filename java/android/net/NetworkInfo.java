@@ -108,6 +108,11 @@ public class NetworkInfo implements Parcelable
         return mState == State.CONNECTED;
     }
 
+    public synchronized void setIsAvailable(boolean available)
+    {
+        mIsAvailable = available;
+    }
+
     public synchronized boolean isAvailable()
     {
         return mIsAvailable;

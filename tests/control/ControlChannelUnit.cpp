@@ -1,5 +1,7 @@
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <thread>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -238,6 +240,59 @@ static void CheckText()
     Check(ControlChannel::CopyText(destination, sizeof(destination), nullptr) && destination[0] == '\0', "a null source is an empty string");
 }
 
+static void CheckClipboardPipes()
+{
+    ControlChannel::Endpoint app{};
+    int hostDescriptor = ControlChannel::INVALID_FILE_DESCRIPTOR;
+    ControlChannel::CreatePair(app, hostDescriptor);
+
+    ControlChannel::Endpoint host{};
+    ControlChannel::Adopt(hostDescriptor, host);
+
+    int pipeDescriptors[2];
+    Check(pipe2(pipeDescriptors, O_CLOEXEC) == 0, "a clipboard pipe opens");
+
+    ControlChannel::Message request{};
+    ControlChannel::Prepare(request, ControlChannel::MessageKind::ReadClipboard);
+    Check(ControlChannel::SendWithDescriptors(app, request, &pipeDescriptors[1], 1) == ControlChannel::Result::Ok, "the app asks for the clipboard");
+    close(pipeDescriptors[1]);
+
+    ControlChannel::Message received{};
+    int carried[ControlChannel::MAX_DESCRIPTORS];
+    uint32_t carriedCount = ControlChannel::MAX_DESCRIPTORS;
+    Check(ControlChannel::ReceiveWithDescriptors(host, received, carried, carriedCount, 1000) == ControlChannel::Result::Ok, "the host gets it");
+    Check(received.kind == ControlChannel::MessageKind::ReadClipboard && carriedCount == 1, "the request carries its pipe");
+    Check(strcmp(ControlChannel::MessageKindName(received.kind), "ReadClipboard") == 0, "the request has a name");
+
+    std::string text(1u << 20, 'x');
+    text.insert(0, "1h\xc3\xa9llo ");
+
+    std::thread writer([&] {
+        Check(ControlChannel::WriteAll(carried[0], text.data(), text.size(), 1000), "the host writes all of it");
+        close(carried[0]);
+    });
+
+    std::string reply;
+    Check(ControlChannel::ReadAll(pipeDescriptors[0], reply, ControlChannel::MAX_CLIPBOARD_BYTES + 1, 1000), "the app reads to the end");
+    writer.join();
+    close(pipeDescriptors[0]);
+    Check(reply == text, "the text arrives whole");
+
+    Check(pipe2(pipeDescriptors, O_CLOEXEC) == 0, "a second pipe opens");
+    close(pipeDescriptors[1]);
+    Check(ControlChannel::ReadAll(pipeDescriptors[0], reply, 16, 1000) && reply.empty(), "a host with no text just closes the pipe");
+    close(pipeDescriptors[0]);
+
+    Check(pipe2(pipeDescriptors, O_CLOEXEC) == 0, "a third pipe opens");
+    Check(write(pipeDescriptors[1], "too long", 8) == 8, "oversized text is written");
+    close(pipeDescriptors[1]);
+    Check(!ControlChannel::ReadAll(pipeDescriptors[0], reply, 4, 1000), "text over the limit is refused");
+    close(pipeDescriptors[0]);
+
+    ControlChannel::Close(app);
+    ControlChannel::Close(host);
+}
+
 int main()
 {
     CheckPairAndRoundTrip();
@@ -246,6 +301,7 @@ int main()
     CheckMalformed();
     CheckTimeoutAndClose();
     CheckText();
+    CheckClipboardPipes();
 
     printf("%s: %d failure(s)\n", failures == 0 ? "control channel" : "control channel FAILED", failures);
 

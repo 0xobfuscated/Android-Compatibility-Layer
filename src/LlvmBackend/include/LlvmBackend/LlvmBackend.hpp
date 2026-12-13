@@ -74,6 +74,7 @@ namespace LlvmBackend
         bool emitIrToStderr = false;
         bool verifyModule = true;
         bool directMemoryAccess = false;
+        bool directCalls = true;
         bool traceBlocks = false;
         bool reportForeignAccess = false;
         uint64_t arenaBase = 0;

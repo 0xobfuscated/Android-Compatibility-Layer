@@ -14,7 +14,7 @@
 
 static bool KindIsKnown(ControlChannel::MessageKind kind)
 {
-    return kind > ControlChannel::MessageKind::Invalid && kind <= ControlChannel::MessageKind::Exit;
+    return kind > ControlChannel::MessageKind::Invalid && kind <= ControlChannel::MessageKind::ReadClipboard;
 }
 
 static void TerminateText(char* text, uint32_t capacity)
@@ -58,11 +58,11 @@ static void SanitiseMessage(ControlChannel::Message& message)
     }
 }
 
-static ControlChannel::Result WaitReadable(int fileDescriptor, int timeoutMillis)
+static ControlChannel::Result WaitFor(int fileDescriptor, short events, int timeoutMillis)
 {
     pollfd watched{};
     watched.fd = fileDescriptor;
-    watched.events = POLLIN;
+    watched.events = events;
 
     for (;;)
     {
@@ -73,6 +73,11 @@ static ControlChannel::Result WaitReadable(int fileDescriptor, int timeoutMillis
 
         return ControlChannel::Result::ReceiveFailed;
     }
+}
+
+static ControlChannel::Result WaitReadable(int fileDescriptor, int timeoutMillis)
+{
+    return WaitFor(fileDescriptor, POLLIN, timeoutMillis);
 }
 
 ControlChannel::Result ControlChannel::CreatePair(Endpoint& endpoint, int& peerDescriptor)
@@ -384,7 +389,77 @@ const char* ControlChannel::MessageKindName(MessageKind kind)
         case MessageKind::GuestPresents: return "GuestPresents";
         case MessageKind::LaunchPackage: return "LaunchPackage";
         case MessageKind::Exit: return "Exit";
+        case MessageKind::SetClipboard: return "SetClipboard";
+        case MessageKind::ReadClipboard: return "ReadClipboard";
     }
 
     return "Unknown";
+}
+
+bool ControlChannel::WriteAll(int fileDescriptor, const void* data, size_t sizeBytes, int timeoutMillis)
+{
+    int flags = fcntl(fileDescriptor, F_GETFL);
+    if (flags < 0 || fcntl(fileDescriptor, F_SETFL, flags | O_NONBLOCK) != 0)
+    {
+        return false;
+    }
+
+    const char* cursor = static_cast<const char*>(data);
+
+    while (sizeBytes > 0)
+    {
+        ssize_t wrote = write(fileDescriptor, cursor, sizeBytes);
+
+        if (wrote > 0)
+        {
+            cursor += wrote;
+            sizeBytes -= (size_t)wrote;
+            continue;
+        }
+
+        if (wrote < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (wrote < 0 && errno != EAGAIN)
+        {
+            return false;
+        }
+        if (WaitFor(fileDescriptor, POLLOUT, timeoutMillis) != Result::Ok)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ControlChannel::ReadAll(int fileDescriptor, std::string& data, size_t maxBytes, int timeoutMillis)
+{
+    data.clear();
+    char chunk[4096];
+
+    for (;;)
+    {
+        if (WaitReadable(fileDescriptor, timeoutMillis) != Result::Ok)
+        {
+            return false;
+        }
+
+        ssize_t got = read(fileDescriptor, chunk, sizeof(chunk));
+        if (got < 0 && (errno == EINTR || errno == EAGAIN))
+        {
+            continue;
+        }
+        if (got < 0 || data.size() + (size_t)got > maxBytes)
+        {
+            return false;
+        }
+        if (got == 0)
+        {
+            return true;
+        }
+
+        data.append(chunk, (size_t)got);
+    }
 }

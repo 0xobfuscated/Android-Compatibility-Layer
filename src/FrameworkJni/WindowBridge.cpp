@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -26,6 +27,17 @@ static void HandleFrame(void* context, uint64_t frameTimeNanos)
     session->frameArrived = true;
     session->framePending = false;
     session->lastFrameTimeNanos = frameTimeNanos;
+}
+
+static constexpr uint64_t INTERACTIVE_RESIZE_INTERVAL_NANOS = 33333333;
+
+static WaylandClient::Surface& DrawnSurface(WindowBridge::Session& session)
+{
+    if (session.guestPresents)
+    {
+        return session.overlay;
+    }
+    return session.surface;
 }
 
 static int WatchedDescriptor(const WindowBridge::Session& session)
@@ -53,7 +65,7 @@ WindowBridge::Result WindowBridge::Open(uint32_t width, uint32_t height, const c
     {
         if (WaylandClient::Connect(session.connection) != WaylandClient::Result::Ok) return Result::NoCompositor;
 
-        if (WaylandClient::CreateSurface(session.connection, width, height, title, session.surface) != WaylandClient::Result::Ok)
+        if (WaylandClient::CreateSurface(session.connection, width, height, title, session.surface, packageName) != WaylandClient::Result::Ok)
         {
             WaylandClient::Disconnect(session.connection);
             return Result::SurfaceFailed;
@@ -111,6 +123,7 @@ void WindowBridge::Close(Session& session)
         return;
     }
 
+    WaylandClient::DestroySurface(session.overlay);
     WaylandClient::DestroySurface(session.surface);
     WaylandClient::Disconnect(session.connection);
 
@@ -125,6 +138,15 @@ static void ClearToTransparent(Rasterizer::Surface& surface)
     for (uint32_t row = 0; row < surface.height; row++)
     {
         std::memset(surface.pixels + static_cast<size_t>(row) * surface.stride, 0, static_cast<size_t>(surface.width) * 4);
+    }
+}
+
+void WindowBridge::SetGuestPresents(Session& session, bool guestPresents)
+{
+    session.guestPresents = guestPresents;
+    if (!guestPresents && session.overlay.surface)
+    {
+        WaylandClient::DestroySurface(session.overlay);
     }
 }
 
@@ -144,23 +166,46 @@ WindowBridge::Result WindowBridge::BeginFrame(Session& session)
         Rasterizer::WrapSurface(hostedBuffer->pixels, session.hosted.width, session.hosted.height, session.hosted.stride, session.target);
         Rasterizer::Begin(session.target, session.canvas);
 
-        if (session.transparent) ClearToTransparent(session.target);
+        if (session.transparent || session.guestPresents)
+        {
+            ClearToTransparent(session.target);
+        }
 
         return Result::Ok;
     }
 
-    WaylandClient::Buffer* buffer = nullptr;
-    if (WaylandClient::AcquireBuffer(session.surface, buffer) != WaylandClient::Result::Ok)
+    if (session.guestPresents && !session.overlay.surface &&
+        WaylandClient::CreateOverlay(session.connection, session.surface, session.overlay) != WaylandClient::Result::Ok)
     {
+        return Result::SurfaceFailed;
+    }
+
+    WaylandClient::Surface& surface = DrawnSurface(session);
+    if ((surface.width != session.surface.width || surface.height != session.surface.height) &&
+        WaylandClient::Resize(session.connection, surface, session.surface.width, session.surface.height) != WaylandClient::Result::Ok)
+    {
+        return Result::NoFreeBuffer;
+    }
+
+    WaylandClient::Buffer* buffer = nullptr;
+    if (WaylandClient::AcquireBuffer(surface, buffer) != WaylandClient::Result::Ok)
+    {
+        if (session.guestPresents)
+        {
+            return Result::NoFreeBuffer;
+        }
         WaylandClient::Roundtrip(session.connection);
-        if (WaylandClient::AcquireBuffer(session.surface, buffer) != WaylandClient::Result::Ok) return Result::NoFreeBuffer;
+        if (WaylandClient::AcquireBuffer(surface, buffer) != WaylandClient::Result::Ok) return Result::NoFreeBuffer;
     }
 
     session.current = buffer;
     Rasterizer::WrapSurface(buffer->pixels, buffer->width, buffer->height, buffer->stride, session.target);
     Rasterizer::Begin(session.target, session.canvas);
 
-    if (session.transparent) ClearToTransparent(session.target);
+    if (session.transparent || session.guestPresents)
+    {
+        ClearToTransparent(session.target);
+    }
 
     return Result::Ok;
 }
@@ -189,7 +234,12 @@ WindowBridge::Result WindowBridge::EndFrame(Session& session)
 
         Overlay::DrawInto(session.hostedCurrent->pixels, session.hosted.width, session.hosted.height, session.hosted.stride);
         DumpFrame(session.hostedCurrent->pixels, session.hostedCurrent->sizeBytes);
-        HostedWindow::Present(session.hosted, session.hostedIndex, session.lastFrameTimeNanos);
+        ControlChannel::FrameLayer layer = ControlChannel::FrameLayer::Window;
+        if (session.guestPresents)
+        {
+            layer = ControlChannel::FrameLayer::Overlay;
+        }
+        HostedWindow::Present(session.hosted, session.hostedIndex, session.lastFrameTimeNanos, layer);
         session.hostedCurrent = nullptr;
         session.hostedIndex = HostedWindow::INVALID_BUFFER_INDEX;
         return Result::Ok;
@@ -199,7 +249,7 @@ WindowBridge::Result WindowBridge::EndFrame(Session& session)
 
     Overlay::DrawInto(session.current->pixels, session.current->width, session.current->height, session.current->stride);
     DumpFrame(session.current->pixels, session.current->sizeBytes);
-    WaylandClient::Present(session.connection, session.surface, *session.current);
+    WaylandClient::Present(session.connection, DrawnSurface(session), *session.current);
     session.current = nullptr;
     return Result::Ok;
 }
@@ -277,7 +327,18 @@ static void ApplyPendingResize(WindowBridge::Session& session)
 
     if (session.current != nullptr) return;
 
+    uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (session.guestPresents && surface.interactiveResize && now - session.lastResizeNanos < INTERACTIVE_RESIZE_INTERVAL_NANOS)
+    {
+        return;
+    }
+
     WaylandClient::Result resized = WaylandClient::Resize(session.connection, surface, width, height);
+
+    if (resized == WaylandClient::Result::NoFreeBuffer)
+    {
+        return;
+    }
 
     if (resized != WaylandClient::Result::Ok)
     {
@@ -289,6 +350,7 @@ static void ApplyPendingResize(WindowBridge::Session& session)
     }
 
     fprintf(stderr, "[windowbridge] the window is now %ux%u\n", width, height);
+    session.lastResizeNanos = now;
 
     session.resizedWidth = width;
     session.resizedHeight = height;
@@ -350,6 +412,12 @@ WindowBridge::Result WindowBridge::Poll(Session& session, int timeoutMillis)
         }
     }
 
+    if (!session.isHosted && WaylandClient::DispatchQueued(session.connection) != WaylandClient::Result::Ok)
+    {
+        WaylandClient::ReportConnectionError(session.connection);
+        session.surface.closeRequested = true;
+        return Result::NoCompositor;
+    }
     ApplyPendingResize(session);
 
     return Result::Ok;
@@ -369,6 +437,45 @@ bool WindowBridge::NextInputEvent(Session& session, WaylandClient::InputEvent& e
     if (session.isHosted) return HostedWindow::NextInputEvent(session.hosted, event);
 
     return WaylandClient::NextInputEvent(session.connection, event);
+}
+
+bool WindowBridge::SetClipboardText(Session& session, const std::string& text)
+{
+    if (!session.open)
+    {
+        return false;
+    }
+    if (session.isHosted)
+    {
+        return HostedWindow::SetClipboardText(session.hosted, text);
+    }
+    return WaylandClient::SetClipboardText(session.connection, text);
+}
+
+bool WindowBridge::ClearClipboard(Session& session)
+{
+    if (!session.open)
+    {
+        return false;
+    }
+    if (session.isHosted)
+    {
+        return HostedWindow::ClearClipboard(session.hosted);
+    }
+    return WaylandClient::ClearClipboard(session.connection);
+}
+
+bool WindowBridge::ClipboardText(Session& session, std::string& text)
+{
+    if (!session.open)
+    {
+        return false;
+    }
+    if (session.isHosted)
+    {
+        return HostedWindow::ClipboardText(session.hosted, text);
+    }
+    return WaylandClient::ClipboardText(session.connection, text);
 }
 
 bool WindowBridge::ConsumeResize(Session& session, uint32_t& width, uint32_t& height)

@@ -5,6 +5,8 @@
 #include <thread>
 
 #include "GuestRuntime/GuestRuntime.hpp"
+#include "GuestLibc/HostBridge.hpp"
+#include "Interpreter/Interpreter.hpp"
 
 static constexpr uint32_t MOVZ_X0_ONE = 0xD2800020u;
 static constexpr uint32_t MOVZ_X0_TWO = 0xD2800040u;
@@ -66,6 +68,11 @@ static bool CallAt(GuestRuntime::Instance& instance, GuestState::GuestAddress en
     return CallWith(instance, entry, 0, returned);
 }
 
+static void InvalidateGuestCode(void* context, uint64_t address, uint64_t length)
+{
+    GuestRuntime::InvalidateBlocks(*(GuestRuntime::Instance*)context, (GuestState::GuestAddress)address, length);
+}
+
 static int RunTier(bool recompile)
 {
     printf("--- %s ---\n", recompile ? "T1 (recompiling)" : "T0 (interpreting)");
@@ -81,8 +88,8 @@ static int RunTier(bool recompile)
     }
 
     GuestState::GuestAddress code{};
-    if (GuestRuntime::Reserve(instance, 0x4000, 0x4000, code) != GuestRuntime::Result::Ok ||
-        GuestRuntime::Commit(instance, code, 0x4000, true, true, true) != GuestRuntime::Result::Ok)
+    if (GuestRuntime::Reserve(instance, 0x10000, 0x4000, code) != GuestRuntime::Result::Ok ||
+        GuestRuntime::Commit(instance, code, 0x10000, true, true, true) != GuestRuntime::Result::Ok)
     {
         printf("invalidation-unit FAILED: cannot reserve an executable guest page\n");
         GuestRuntime::Destroy(instance);
@@ -91,13 +98,27 @@ static int RunTier(bool recompile)
 
     const GuestState::MemoryAccessor& memory = GuestRuntime::Memory(instance);
 
+    uint64_t word = 0;
+    Check(!memory.Read(memory.context, (GuestState::GuestAddress)(UINT64_MAX - 15), &word, sizeof(word)),
+          "invalid high addresses fail reads without dereferencing host memory");
+    Check(!memory.Write(memory.context, (GuestState::GuestAddress)(UINT64_MAX - 15), &word, sizeof(word)),
+          "invalid high addresses fail writes without dereferencing host memory");
+
     uint32_t first[2] = {MOVZ_X0_ONE, RET_X30};
     memory.Write(memory.context, code, first, sizeof(first));
 
     uint64_t returned = 0;
     Check(CallAt(instance, code, returned) && returned == 1, "the guest page executes and returns 1");
 
+    GuestState::GuestAddress distantCode = (GuestState::GuestAddress)((uint64_t)code + 0xc000);
+    memory.Write(memory.context, distantCode, first, sizeof(first));
+    Check(CallAt(instance, distantCode, returned) && returned == 1, "a separated code page executes");
     uint64_t decodedAfterFirst = GuestRuntime::GetStatistics(instance).blocksDecoded;
+    uint64_t invalidations = GuestRuntime::GetStatistics(instance).codeInvalidations;
+    GuestRuntime::InvalidateBlocks(instance, code, 0);
+    GuestRuntime::InvalidateBlocks(instance, (GuestState::GuestAddress)((uint64_t)code + 0x8000), 8);
+    Check(GuestRuntime::GetStatistics(instance).codeInvalidations == invalidations,
+          "empty writes and writes to untouched pages do not invalidate code");
 
     Check(CallAt(instance, code, returned) && returned == 1, "a second call still returns 1");
     Check(GuestRuntime::GetStatistics(instance).blocksDecoded == decodedAfterFirst,
@@ -121,6 +142,13 @@ static int RunTier(bool recompile)
     }
 
     uint32_t third[2] = {MOVZ_X0_THREE, RET_X30};
+    HostBridge::SetCodeInvalidator(&InvalidateGuestCode, &instance);
+    HostBridge::CopyBytes((void*)(uint64_t)code, third, sizeof(third));
+    Check(CallAt(instance, code, returned) && returned == 3, "libc memcpy invalidates interpreted and compiled guest code");
+    HostBridge::MoveBytes((void*)(uint64_t)code, first, sizeof(first));
+    Check(CallAt(instance, code, returned) && returned == 1, "libc memmove invalidates interpreted and compiled guest code");
+    HostBridge::SetCodeInvalidator(nullptr, nullptr);
+
     GuestRuntime::Protect(instance, code, 0x4000, true, true, false);
     memory.Write(memory.context, code, third, sizeof(third));
     GuestRuntime::Protect(instance, code, 0x4000, true, false, true);
@@ -310,8 +338,43 @@ static int RunBackgroundCompiler()
     return failures;
 }
 
+static void TranslatedStub(GuestState::Registers* registers, LlvmBackend::RuntimeContext*, Interpreter::ExitStatus* status, uint32_t)
+{
+    registers->general[0] = 42;
+    status->reason = Interpreter::ExitReason::Returned;
+    status->hasTargetAddress = true;
+    status->targetAddress = (GuestState::GuestAddress)registers->general[30];
+    status->stepsExecuted = 2;
+}
+
+static void RunTranslatedInvalidation()
+{
+    GuestRuntime::Instance instance;
+    Check(GuestRuntime::Create({}, instance) == GuestRuntime::Result::Ok, "AOT invalidation runtime starts");
+    GuestState::GuestAddress code{};
+    Check(GuestRuntime::Reserve(instance, 0x4000, 0x4000, code) == GuestRuntime::Result::Ok &&
+              GuestRuntime::Commit(instance, code, 0x4000, true, true, true) == GuestRuntime::Result::Ok,
+          "AOT test page is ready");
+
+    const GuestState::MemoryAccessor& memory = GuestRuntime::Memory(instance);
+    uint32_t instructions[] = {MOVZ_X0_ONE, RET_X30};
+    memory.Write(memory.context, code, instructions, sizeof(instructions));
+
+    GuestState::GuestAddress other = (GuestState::GuestAddress)((uint64_t)code + 0x100);
+    GuestRuntime::RegisterTranslatedBlock(instance, code, (void*)TranslatedStub, 0, (uint64_t)code, (uint64_t)code + 8);
+    GuestRuntime::RegisterTranslatedBlock(instance, other, (void*)TranslatedStub, 0);
+
+    uint64_t returned = 0;
+    Check(CallAt(instance, code, returned) && returned == 42, "precompiled entry executes before patching");
+    memory.Write(memory.context, (GuestState::GuestAddress)((uint64_t)code + 4), instructions + 1, 4);
+    Check(CallAt(instance, code, returned) && returned == 1, "patching inside an AOT function retires its entry and uses guest bytes");
+    Check(CallAt(instance, other, returned) && returned == 42, "unrelated AOT entries stay available");
+    GuestRuntime::Destroy(instance);
+}
+
 int main()
 {
+    RunTranslatedInvalidation();
     RunTier(false);
     RunTier(true);
     RunHotRegions();

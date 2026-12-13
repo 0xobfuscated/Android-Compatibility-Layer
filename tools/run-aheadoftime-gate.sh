@@ -36,8 +36,22 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/cache"
 
+cat > "$work/large.S" <<'ASM'
+.text
+.global LargeRange
+.type LargeRange, %function
+LargeRange:
+    add x0, x0, #1
+    .rept 2048
+    nop
+    .endr
+    add x0, x0, #1
+    ret
+.size LargeRange, .-LargeRange
+ASM
+
 "$CLANG" -O1 -fPIC -shared -march="$GUEST_ARCH" -Wl,-soname,libfunctions.so \
-         -o "$work/libfunctions.so" "$SRC_DIR/functions.c" || exit 1
+         -o "$work/libfunctions.so" "$SRC_DIR/functions.c" "$work/large.S" || exit 1
 
 run()
 {

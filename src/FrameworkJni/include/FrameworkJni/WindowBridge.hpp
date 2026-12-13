@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "HostedWindow/HostedWindow.hpp"
 #include "Rasterizer/Rasterizer.hpp"
@@ -28,6 +29,8 @@ namespace WindowBridge
     {
         WaylandClient::Connection connection;
         WaylandClient::Surface surface;
+        WaylandClient::Surface overlay;
+        bool guestPresents = false;
         WaylandClient::Buffer* current = nullptr;
         HostedWindow::Session hosted;
         HostedWindow::Buffer* hostedCurrent = nullptr;
@@ -37,6 +40,7 @@ namespace WindowBridge
         int epollFileDescriptor = INVALID_FILE_DESCRIPTOR;
         int wakeFileDescriptor = INVALID_FILE_DESCRIPTOR;
         uint64_t lastFrameTimeNanos = 0;
+        uint64_t lastResizeNanos = 0;
         uint32_t resizedWidth = 0;
         uint32_t resizedHeight = 0;
         bool resizePending = false;
@@ -51,6 +55,7 @@ namespace WindowBridge
     void Close(Session& session);
 
     Result BeginFrame(Session& session);
+    void SetGuestPresents(Session& session, bool guestPresents);
     Result EndFrame(Session& session);
     Result RequestFrame(Session& session);
 
@@ -63,6 +68,9 @@ namespace WindowBridge
     bool NextInputEvent(Session& session, WaylandClient::InputEvent& event);
     bool IsCloseRequested(Session& session);
     uint64_t LastFrameTimeNanos(Session& session);
+    bool SetClipboardText(Session& session, const std::string& text);
+    bool ClipboardText(Session& session, std::string& text);
+    bool ClearClipboard(Session& session);
 
     const char* ResultName(Result result);
 }

@@ -184,7 +184,7 @@ if(RUNTIME_ENABLE_AUDIO)
 endif()
 
 add_library(NativeActivityImpl STATIC NativeActivity/NativeActivity.cpp NativeActivity/NativeActivityJni.cpp
-            NativeActivity/NativeWindowBridge.cpp NativeActivity/AudioBridge.cpp NativeActivity/AssetBridge.cpp)
+            NativeActivity/NativeWindowBridge.cpp NativeActivity/AudioBridge.cpp NativeActivity/OpenSlBridge.cpp NativeActivity/AssetBridge.cpp)
 target_link_libraries(NativeActivityImpl PUBLIC NativeActivity GuestRuntimeImpl JniBridgeImpl AbiBridgeImpl AudioDeviceImpl ApkImpl)
 target_include_directories(NativeActivityImpl SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/NativeActivity/compat
                            ${CMAKE_SOURCE_DIR}/third_party/native/include ${RUNTIME_JNI_INCLUDE_DIR})
@@ -271,7 +271,7 @@ target_link_options(JniBridgeGateTest PRIVATE -Wl,--export-dynamic)
 target_compile_options(JniBridgeGateTest PRIVATE -Werror)
 
 add_executable(InvalidationUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/tiers/InvalidationUnit.cpp)
-target_link_libraries(InvalidationUnitTest PRIVATE GuestRuntimeImpl)
+target_link_libraries(InvalidationUnitTest PRIVATE GuestRuntimeImpl GuestLibcImpl)
 target_compile_options(InvalidationUnitTest PRIVATE -Wall -Wextra -Werror)
 
 add_executable(TranslationCacheUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/cache/TranslationCacheUnit.cpp)
@@ -296,6 +296,10 @@ target_link_libraries(OrderingGateTest PRIVATE GuestLibcImpl)
 target_compile_options(OrderingGateTest PRIVATE -Wall -Wextra -Werror)
 
 add_executable(GuestLibcUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/guestlib/GuestLibcUnit.cpp)
+add_executable(OpenSlUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/audio/OpenSlUnit.cpp)
+target_link_libraries(OpenSlUnitTest PRIVATE NativeActivityImpl)
+target_compile_options(OpenSlUnitTest PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME opensl-unit COMMAND OpenSlUnitTest)
 target_link_libraries(GuestLibcUnitTest PRIVATE GuestLibcImpl)
 target_compile_options(GuestLibcUnitTest PRIVATE -Wall -Wextra -Werror)
 

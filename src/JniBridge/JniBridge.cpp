@@ -696,6 +696,11 @@ extern "C" uint64_t AclJniEnterGuest(void* context, uint64_t guestFunction, cons
     std::vector<uint64_t> substituted(slots, slots + count);
     substituted[0] = (uint64_t)state->guestEnv;
 
+    if (state->traceCalls)
+    {
+        fprintf(stderr, "[jnienter] %016llx%s\n", (unsigned long long)guestFunction, descriptor);
+    }
+
     AbiBridge::ArgumentBuffer buffer;
     buffer.slots = substituted.data();
     buffer.slotCount = (uint32_t)count;
@@ -2506,6 +2511,150 @@ static std::unordered_map<uint64_t, uint32_t> gLoaderHandles;
 static std::unordered_map<uint64_t, std::string> gPlatformHandles;
 static std::string gLoaderError;
 
+static constexpr int32_t ANDROID_BITMAP_RESULT_SUCCESS = 0;
+static constexpr int32_t ANDROID_BITMAP_RESULT_BAD_PARAMETER = -1;
+static constexpr int32_t ANDROID_BITMAP_RESULT_JNI_EXCEPTION = -2;
+static constexpr int32_t ANDROID_BITMAP_FORMAT_RGBA_8888 = 1;
+static constexpr uint32_t ANDROID_BITMAP_FLAGS_ALPHA_OPAQUE = 1;
+
+static int32_t CallBitmap(JNIEnv* env, jobject bitmap, const char* name, const char* descriptor, jvalue& result)
+{
+    jmethodID method = nullptr;
+    jclass owner = env->GetObjectClass(bitmap);
+    if (owner)
+    {
+        method = env->GetMethodID(owner, name, descriptor);
+        env->DeleteLocalRef(owner);
+    }
+
+    if (method)
+    {
+        switch (descriptor[strlen(descriptor) - 1])
+        {
+            case 'J':
+                result.j = env->CallLongMethod(bitmap, method);
+                break;
+            case 'I':
+                result.i = env->CallIntMethod(bitmap, method);
+                break;
+            case 'Z':
+                result.z = env->CallBooleanMethod(bitmap, method);
+                break;
+            default:
+                env->CallVoidMethod(bitmap, method);
+                break;
+        }
+    }
+
+    if (env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
+    }
+    if (!method)
+    {
+        return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+    }
+    return ANDROID_BITMAP_RESULT_SUCCESS;
+}
+
+static AbiBridge::Result BitmapInfoHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    JNIEnv* env = HostEnv((JniBridgeState*)context);
+    jobject bitmap = (jobject)registers.general[1];
+    uint64_t infoOut = registers.general[2];
+
+    if (!env || !bitmap)
+    {
+        registers.general[0] = (uint64_t)(uint32_t)ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+        return AbiBridge::Result::Ok;
+    }
+
+    jvalue width{};
+    jvalue height{};
+    jvalue stride{};
+    jvalue alpha{};
+    int32_t outcome = CallBitmap(env, bitmap, "getWidth", "()I", width);
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS)
+    {
+        outcome = CallBitmap(env, bitmap, "getHeight", "()I", height);
+    }
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS)
+    {
+        outcome = CallBitmap(env, bitmap, "nativeRowBytes", "()I", stride);
+    }
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS)
+    {
+        outcome = CallBitmap(env, bitmap, "hasAlpha", "()Z", alpha);
+    }
+
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS && infoOut != 0)
+    {
+        uint32_t flags = 0;
+        if (!alpha.z)
+        {
+            flags = ANDROID_BITMAP_FLAGS_ALPHA_OPAQUE;
+        }
+
+        uint32_t info[5] = {(uint32_t)width.i, (uint32_t)height.i, (uint32_t)stride.i, (uint32_t)ANDROID_BITMAP_FORMAT_RGBA_8888, flags};
+        if (!memory.Write(memory.context, (GuestState::GuestAddress)infoOut, info, sizeof(info)))
+        {
+            return AbiBridge::Result::MalformedArguments;
+        }
+    }
+
+    registers.general[0] = (uint64_t)(uint32_t)outcome;
+    return AbiBridge::Result::Ok;
+}
+
+static AbiBridge::Result BitmapLockHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    JNIEnv* env = HostEnv((JniBridgeState*)context);
+    jobject bitmap = (jobject)registers.general[1];
+    uint64_t addressOut = registers.general[2];
+
+    if (!env || !bitmap)
+    {
+        registers.general[0] = (uint64_t)(uint32_t)ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+        return AbiBridge::Result::Ok;
+    }
+
+    jvalue address{};
+    int32_t outcome = CallBitmap(env, bitmap, "lockPixelsForNative", "()J", address);
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS && address.j == 0)
+    {
+        outcome = ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+    }
+
+    if (outcome == ANDROID_BITMAP_RESULT_SUCCESS && addressOut != 0)
+    {
+        uint64_t pixels = (uint64_t)address.j;
+        if (!memory.Write(memory.context, (GuestState::GuestAddress)addressOut, &pixels, sizeof(pixels)))
+        {
+            return AbiBridge::Result::MalformedArguments;
+        }
+    }
+
+    registers.general[0] = (uint64_t)(uint32_t)outcome;
+    return AbiBridge::Result::Ok;
+}
+
+static AbiBridge::Result BitmapUnlockHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor&)
+{
+    JNIEnv* env = HostEnv((JniBridgeState*)context);
+    jobject bitmap = (jobject)registers.general[1];
+
+    int32_t outcome = ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+    if (env && bitmap)
+    {
+        jvalue ignored{};
+        outcome = CallBitmap(env, bitmap, "unlockPixelsForNative", "()V", ignored);
+    }
+
+    registers.general[0] = (uint64_t)(uint32_t)outcome;
+    return AbiBridge::Result::Ok;
+}
+
 static AbiBridge::Result OpenLibraryHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
 {
     JniBridgeState* state = (JniBridgeState*)context;
@@ -2623,6 +2772,10 @@ static AbiBridge::Result FindSymbolHandler(void* context, GuestState::Registers&
     {
         AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(*state->runtime);
         resolved = AbiBridge::LookupGuestStub(registry, name, address) == AbiBridge::Result::Ok;
+        if (!resolved)
+        {
+            resolved = AbiBridge::LookupGuestData(registry, name, address) == AbiBridge::Result::Ok;
+        }
     }
 
     if (!resolved)
@@ -2698,6 +2851,9 @@ JniBridge::Result JniBridge::RegisterLoaderFunctions(Instance& bridge)
         {"__loader_dlvsym", &FindSymbolHandler},
         {"__loader_dlclose", &CloseLibraryHandler},
         {"__loader_dlerror", &LibraryErrorHandler},
+        {"AndroidBitmap_getInfo", &BitmapInfoHandler},
+        {"AndroidBitmap_lockPixels", &BitmapLockHandler},
+        {"AndroidBitmap_unlockPixels", &BitmapUnlockHandler},
     };
 
     AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(*state->runtime);

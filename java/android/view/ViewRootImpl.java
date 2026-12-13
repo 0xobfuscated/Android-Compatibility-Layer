@@ -715,6 +715,14 @@ public final class ViewRootImpl implements Choreographer.FrameCallback, ViewPare
                 Log.i(TAG, "a surface view owns the window, so its producer presents it from here on");
             }
 
+            Canvas canvas = mWindow.beginFrame();
+            if (canvas == null)
+            {
+                mDrawNeeded = true;
+                return false;
+            }
+            drawPanels(canvas);
+            mWindow.endFrame();
             mFramesDrawn++;
         }
         else

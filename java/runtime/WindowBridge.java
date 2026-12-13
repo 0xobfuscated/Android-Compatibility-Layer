@@ -5,6 +5,7 @@ import android.os.Looper;
 import android.view.Choreographer;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import java.nio.charset.StandardCharsets;
 
 public final class WindowBridge implements Poller
 {
@@ -43,8 +44,8 @@ public final class WindowBridge implements Poller
     private boolean mPollFailed;
     private boolean mGuestPresents;
     private boolean mGuestWatchesDescriptors;
-    private final int mWidth;
-    private final int mHeight;
+    private int mWidth;
+    private int mHeight;
     private final Canvas mCanvas = new Canvas();
 
     private WindowBridge(long handle, int width, int height)
@@ -203,10 +204,16 @@ public final class WindowBridge implements Poller
             return;
         }
 
+        if (isCloseRequested())
+        {
+            Looper.quitMainLooper();
+            return;
+        }
+
         mGuestWatchesDescriptors = SurfaceBridge.serviceLooper();
 
-        deliverInput();
         deliverResize();
+        deliverInput();
 
         if (nativeConsumeFrame(mHandle)) Choreographer.getInstance().doFrame(android.os.SystemClock.uptimeNanos());
     }
@@ -235,6 +242,8 @@ public final class WindowBridge implements Poller
         if (mHandle == 0 || mResizeListener == null) return;
         if (!nativeConsumeResize(mHandle, mResizeSize)) return;
 
+        mWidth = mResizeSize[0];
+        mHeight = mResizeSize[1];
         mResizeListener.onWindowResized(mResizeSize[0], mResizeSize[1]);
     }
 
@@ -277,6 +286,36 @@ public final class WindowBridge implements Poller
         mTracker.track(action, pointerId, x, y, eventTime, metaState, mMotionSink);
     }
 
+    public boolean setClipboardText(CharSequence text)
+    {
+        if (mHandle == 0)
+        {
+            return false;
+        }
+
+        byte[] utf8 = null;
+        if (text != null)
+        {
+            utf8 = text.toString().getBytes(StandardCharsets.UTF_8);
+        }
+        return nativeSetClipboard(mHandle, utf8);
+    }
+
+    public String clipboardText()
+    {
+        if (mHandle == 0)
+        {
+            return null;
+        }
+
+        byte[] utf8 = nativeClipboard(mHandle);
+        if (utf8 == null)
+        {
+            return null;
+        }
+        return new String(utf8, StandardCharsets.UTF_8);
+    }
+
     public void injectTap(float x, float y)
     {
         long now = android.os.SystemClock.uptimeMillis();
@@ -314,4 +353,8 @@ public final class WindowBridge implements Poller
     private static native long nativeLastFrameTimeNanos(long handle);
 
     private static native boolean nativeIsCloseRequested(long handle);
+
+    private static native boolean nativeSetClipboard(long handle, byte[] utf8);
+
+    private static native byte[] nativeClipboard(long handle);
 }

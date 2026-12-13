@@ -216,6 +216,19 @@ static AheadOfTime::Result DiscoverRanges(GuestRuntime::Instance& runtime, uint3
 
     LlvmBackend::ReturnFreedMemory();
 
+    std::vector<CodeMap::FunctionRange> bounded;
+    for (const CodeMap::FunctionRange& range : ranges)
+    {
+        for (uint64_t at = (uint64_t)range.startAddress; at < (uint64_t)range.endAddress; at += 4096)
+        {
+            CodeMap::FunctionRange part = range;
+            part.startAddress = (GuestState::GuestAddress)at;
+            part.endAddress = (GuestState::GuestAddress)std::min(at + 4096, (uint64_t)range.endAddress);
+            bounded.push_back(std::move(part));
+        }
+    }
+    ranges = std::move(bounded);
+
     translatable.clear();
     translatable.reserve(ranges.size());
 
@@ -461,6 +474,7 @@ static AheadOfTime::Result BuildLibrary(GuestRuntime::Instance& runtime, const s
 {
     LlvmBackend::Configuration backendConfiguration;
     backendConfiguration.directMemoryAccess = true;
+    backendConfiguration.directCalls = false;
 
     GuestState::GuestAddress configuredArenaBase{};
     uint64_t configuredArenaLength = 0;
@@ -664,7 +678,8 @@ AheadOfTime::Result AheadOfTime::Translate(GuestRuntime::Instance& runtime, uint
 
         for (uint64_t index = 0; index < function.blocks.size(); ++index)
         {
-            if (GuestRuntime::RegisterTranslatedBlock(runtime, function.blocks[index].guestAddress, hostEntry, (uint32_t)index) !=
+            if (GuestRuntime::RegisterTranslatedBlock(runtime, function.blocks[index].guestAddress, hostEntry, (uint32_t)index,
+                                                      (uint64_t)found->startAddress, (uint64_t)found->endAddress) !=
                 GuestRuntime::Result::Ok)
                 continue;
 

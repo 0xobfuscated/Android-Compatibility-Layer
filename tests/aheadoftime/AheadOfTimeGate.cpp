@@ -17,6 +17,7 @@ struct FunctionCase
 };
 
 static const FunctionCase FUNCTION_CASES[] = {
+    {"LargeRange", 17, 19},
     {"SumTo", 97, 4656},
     {"CollatzSteps", 27, 111},
     {"NestedLoops", 13, 606},
@@ -179,8 +180,8 @@ int main(int argc, char** argv)
            (unsigned long long)counters.blocksInterpreted, (unsigned long long)counters.blocksExecutedNative,
            (unsigned long long)counters.trapsHit);
 
-    Check(statistics.cacheHit || statistics.directCallsEmitted > 0,
-          "a guest call to a known function became a direct host call rather than a dispatcher round trip");
+    Check(statistics.directCallsEmitted == 0,
+          "AOT calls use the dispatcher so patched targets cannot be bypassed");
     Check(counters.blocksExecutedTranslated > 0, "translated code actually ran");
     Check(counters.blocksInterpreted == 0, "nothing was interpreted at run time");
     Check(counters.blocksExecutedNative == 0, "nothing went through the run-time block JIT either");

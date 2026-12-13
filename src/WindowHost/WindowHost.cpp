@@ -53,6 +53,9 @@ struct HostState
     bool sentFullscreen = false;
     bool sentMaximized = false;
     bool windowOpen = false;
+    bool showing = false;
+    WaylandClient::Surface overlay;
+    bool overlayShown = false;
     bool helloSeen = false;
     bool channelOpen = true;
     bool stopSent = false;
@@ -176,6 +179,7 @@ static void CommitFrame(HostState& state, HostedBuffer* buffer, int fence)
     WaylandClient::PresentExternal(state.connection, state.surface, buffer->buffer, buffer->width, buffer->height, state.sentWidth,
                                    state.sentHeight);
     buffer->attached = true;
+    state.showing = true;
 
     WaylandClient::RequestFrame(state.connection, state.surface, &HandleFrameDone, &state);
 }
@@ -331,9 +335,12 @@ static void CloseWindow(HostState& state)
 
     epoll_ctl(state.epollFileDescriptor, EPOLL_CTL_DEL, state.connection.fileDescriptor, nullptr);
 
+    WaylandClient::DestroySurface(state.overlay);
     WaylandClient::DestroySurface(state.surface);
     WaylandClient::Disconnect(state.connection);
     state.windowOpen = false;
+    state.showing = false;
+    state.overlayShown = false;
 }
 
 static void OpenWindow(HostState& state, const ControlChannel::HelloPayload& hello)
@@ -356,7 +363,8 @@ static void OpenWindow(HostState& state, const ControlChannel::HelloPayload& hel
 
     const char* title = hello.title[0] != '\0' ? hello.title : hello.packageName;
 
-    WaylandClient::Result created = WaylandClient::CreateHostedSurface(state.connection, hello.width, hello.height, title, state.surface);
+    WaylandClient::Result created =
+        WaylandClient::CreateHostedSurface(state.connection, hello.width, hello.height, title, state.surface, hello.packageName);
 
     if (created != WaylandClient::Result::Ok)
     {
@@ -455,6 +463,23 @@ static void ForgetBuffers(HostState& state, uint32_t generation)
     }
 }
 
+static void PresentOverlay(HostState& state, HostedBuffer* buffer, int fence)
+{
+    WaitForFence(fence);
+
+    if (!state.overlay.surface && WaylandClient::CreateOverlay(state.connection, state.surface, state.overlay) != WaylandClient::Result::Ok)
+    {
+        WaylandClient::DestroySurface(state.overlay);
+        SendReleased(state, *buffer);
+        return;
+    }
+
+    WaylandClient::PresentExternal(state.connection, state.overlay, buffer->buffer, buffer->width, buffer->height, state.sentWidth,
+                                   state.sentHeight);
+    buffer->attached = true;
+    state.overlayShown = true;
+}
+
 static void PresentFrame(HostState& state, const ControlChannel::FrameReadyPayload& payload, int fence)
 {
     HostedBuffer* buffer = state.windowOpen ? FindBuffer(state, payload.generation, payload.index) : nullptr;
@@ -470,7 +495,19 @@ static void PresentFrame(HostState& state, const ControlChannel::FrameReadyPaylo
         return;
     }
 
-    if (state.surface.frameRequested)
+    if (payload.layer == ControlChannel::FrameLayer::Overlay)
+    {
+        PresentOverlay(state, buffer, fence);
+        return;
+    }
+
+    if (payload.layer == ControlChannel::FrameLayer::Window && state.overlayShown)
+    {
+        WaylandClient::HideSurface(state.connection, state.overlay);
+        state.overlayShown = false;
+    }
+
+    if (state.showing && state.surface.frameRequested)
     {
         if (state.pendingBuffer && state.pendingBuffer != buffer)
         {
@@ -484,6 +521,39 @@ static void PresentFrame(HostState& state, const ControlChannel::FrameReadyPaylo
     }
 
     CommitFrame(state, buffer, fence);
+}
+
+static void SetClipboard(HostState& state, bool hasText, const int* descriptors, uint32_t descriptorCount)
+{
+    if (!state.windowOpen)
+    {
+        return;
+    }
+
+    if (!hasText)
+    {
+        WaylandClient::ClearClipboard(state.connection);
+        return;
+    }
+
+    std::string text;
+    if (descriptorCount > 0 &&
+        ControlChannel::ReadAll(descriptors[0], text, ControlChannel::MAX_CLIPBOARD_BYTES, ControlChannel::CLIPBOARD_TIMEOUT_MILLIS))
+    {
+        WaylandClient::SetClipboardText(state.connection, text);
+    }
+}
+
+static void ReadClipboard(HostState& state, const int* descriptors, uint32_t descriptorCount)
+{
+    std::string text;
+    if (descriptorCount == 0 || !state.windowOpen || !WaylandClient::ClipboardText(state.connection, text))
+    {
+        return;
+    }
+
+    text.insert(text.begin(), '1');
+    ControlChannel::WriteAll(descriptors[0], text.data(), text.size(), ControlChannel::CLIPBOARD_TIMEOUT_MILLIS);
 }
 
 static void HandleMessage(HostState& state, const ControlChannel::Message& message, int* descriptors, uint32_t& descriptorCount)
@@ -526,6 +596,14 @@ static void HandleMessage(HostState& state, const ControlChannel::Message& messa
 
         case ControlChannel::MessageKind::SetFullscreen:
             if (state.windowOpen) WaylandClient::SetFullscreen(state.surface, message.payload.fullscreen.fullscreen);
+            break;
+
+        case ControlChannel::MessageKind::SetClipboard:
+            SetClipboard(state, message.payload.clipboard.hasText, descriptors, descriptorCount);
+            break;
+
+        case ControlChannel::MessageKind::ReadClipboard:
+            ReadClipboard(state, descriptors, descriptorCount);
             break;
 
         default:

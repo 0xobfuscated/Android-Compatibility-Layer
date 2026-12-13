@@ -308,6 +308,8 @@ struct TranslatedBlock
 {
     void* hostEntry = nullptr;
     uint32_t entryBlock = 0;
+    uint64_t rangeStart = 0;
+    uint64_t rangeEnd = 0;
 };
 
 struct NativeEntry
@@ -359,6 +361,7 @@ struct GuestRuntimeState
     std::vector<LlvmBackend::CompiledFunction> retiredCode;
     uint64_t codeLowAddress = UINT64_MAX;
     uint64_t codeHighAddress = 0;
+    std::unordered_set<uint64_t> codePages;
     std::vector<std::thread> compilers;
     std::mutex compileMutex;
     std::condition_variable compileWake;
@@ -488,7 +491,10 @@ static bool MemoryRead(void* context, GuestState::GuestAddress address, void* de
         return true;
     }
 
-    if (raw < HOST_ADDRESS_FLOOR) return false;
+    if (raw < HOST_ADDRESS_FLOOR || raw > INTPTR_MAX || length > INTPTR_MAX - raw)
+    {
+        return false;
+    }
     if (length != 0) memcpy(destination, (const void*)raw, (size_t)length);
 
     return true;
@@ -513,7 +519,10 @@ static bool MemoryWrite(void* context, GuestState::GuestAddress address, const v
         return true;
     }
 
-    if (raw < HOST_ADDRESS_FLOOR) return false;
+    if (raw < HOST_ADDRESS_FLOOR || raw > INTPTR_MAX || length > INTPTR_MAX - raw)
+    {
+        return false;
+    }
     if (length != 0) memcpy((void*)raw, source, (size_t)length);
 
     return true;
@@ -913,6 +922,10 @@ static const Ir::Block* BlockAt(GuestRuntimeState* state, uint64_t address, Gues
 
     if (address < state->codeLowAddress) state->codeLowAddress = address;
     if (reach > state->codeHighAddress) state->codeHighAddress = reach;
+    for (uint64_t page = address / state->pageBytes; page <= (reach - 1) / state->pageBytes; ++page)
+    {
+        state->codePages.insert(page);
+    }
 
     Bump(state->statistics.blocksDecoded);
     auto inserted = state->blocks.emplace(address, std::move(function));
@@ -1371,6 +1384,72 @@ static GuestRuntime::Result ThreadPointerForHostThread(GuestRuntimeState* state,
     return GuestRuntime::Result::Ok;
 }
 
+static std::mutex gLiveStatesMutex;
+static std::unordered_set<GuestRuntimeState*> gLiveStates;
+
+static void ForgetLiveState(GuestRuntimeState* state)
+{
+    std::lock_guard<std::mutex> guard(gLiveStatesMutex);
+    gLiveStates.erase(state);
+}
+
+struct HostThreadStack
+{
+    GuestRuntimeState* owner = nullptr;
+    GuestState::GuestAddress top{};
+    bool busy = false;
+
+    ~HostThreadStack()
+    {
+        if (!owner)
+        {
+            return;
+        }
+
+        std::lock_guard<std::mutex> guard(gLiveStatesMutex);
+        if (gLiveStates.contains(owner))
+        {
+            ReturnStack(owner, top);
+        }
+    }
+};
+
+static thread_local HostThreadStack gHostStack;
+
+static constexpr uint64_t NESTED_STACK_GAP = 256;
+
+struct HostStackBusyScope
+{
+    bool held = false;
+
+    ~HostStackBusyScope()
+    {
+        if (held)
+        {
+            gHostStack.busy = false;
+        }
+    }
+};
+
+static GuestRuntime::Result StackForHostThread(GuestRuntimeState* state, GuestState::GuestAddress& stackTop)
+{
+    if (gHostStack.owner != state || gHostStack.top == GuestState::GuestAddress{})
+    {
+        GuestState::GuestAddress allocated{};
+        GuestRuntime::Result result = TakeStack(state, allocated);
+        if (result != GuestRuntime::Result::Ok)
+        {
+            return result;
+        }
+
+        gHostStack.owner = state;
+        gHostStack.top = allocated;
+    }
+
+    stackTop = gHostStack.top;
+    return GuestRuntime::Result::Ok;
+}
+
 struct ActiveRegisterScope
 {
     GuestState::Registers* previousRegisters = nullptr;
@@ -1784,10 +1863,37 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
 
     GuestStackBoundsScope stackBounds;
     BorrowedStack borrowed;
+    HostStackBusyScope hostStack;
     CallTokenScope token;
     ActiveRegisterScope active(state, registers);
 
     EnsureFaultStack();
+
+    uint64_t outerBase = 0;
+    uint64_t outerBytes = 0;
+    if (registers.stackPointer == 0 && outer && GuestRuntime::CurrentGuestStack(outerBase, outerBytes) &&
+        outer->stackPointer > outerBase + NESTED_STACK_GAP && outer->stackPointer <= outerBase + outerBytes)
+    {
+        registers.stackPointer = (outer->stackPointer - NESTED_STACK_GAP) & ~(uint64_t)15;
+    }
+
+    if (registers.stackPointer == 0 && !gHostStack.busy)
+    {
+        GuestState::GuestAddress stackTop{};
+        GuestRuntime::Result allocated = StackForHostThread(state, stackTop);
+        if (allocated != GuestRuntime::Result::Ok)
+        {
+            return allocated;
+        }
+
+        gHostStack.busy = true;
+        hostStack.held = true;
+
+        registers.stackPointer = (uint64_t)stackTop;
+
+        gGuestStackTop = (uint64_t)stackTop;
+        gGuestStackBytes = state->configuration.stackBytes;
+    }
 
     if (registers.stackPointer == 0)
     {
@@ -2159,6 +2265,10 @@ static void MapSentinelReturnPage(uint64_t pageBytes)
 GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, Instance& instance)
 {
     GuestRuntimeState* state = new GuestRuntimeState();
+    {
+        std::lock_guard<std::mutex> guard(gLiveStatesMutex);
+        gLiveStates.insert(state);
+    }
     state->identity = gNextStateIdentity.fetch_add(1, std::memory_order_relaxed);
     state->configuration = configuration;
     state->pageBytes = Platform::HostPageBytes();
@@ -2171,6 +2281,7 @@ GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, In
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (mapped == MAP_FAILED)
     {
+        ForgetLiveState(state);
         delete state;
         return Result::ArenaUnavailable;
     }
@@ -2178,6 +2289,7 @@ GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, In
     if ((uint64_t)mapped != configuration.arenaBase)
     {
         munmap(mapped, (size_t)length);
+        ForgetLiveState(state);
         delete state;
         return Result::ArenaUnavailable;
     }
@@ -2344,6 +2456,8 @@ void GuestRuntime::Destroy(Instance& instance)
         LlvmBackend::Shutdown(state->backend);
     }
 
+    ForgetLiveState(state);
+
     if (state->arena) munmap(state->arena, (size_t)state->arenaLength);
 
     delete state;
@@ -2447,7 +2561,7 @@ GuestRuntime::Result GuestRuntime::RegisterDataObject(Instance& instance, const 
 }
 
 GuestRuntime::Result GuestRuntime::RegisterTranslatedBlock(Instance& instance, GuestState::GuestAddress blockAddress, void* hostEntry,
-                                                           uint32_t entryBlock)
+                                                           uint32_t entryBlock, uint64_t rangeStart, uint64_t rangeEnd)
 {
     GuestRuntimeState* state = Implementation(instance);
     if (!state) return Result::ArenaUnavailable;
@@ -2456,8 +2570,30 @@ GuestRuntime::Result GuestRuntime::RegisterTranslatedBlock(Instance& instance, G
     TranslatedBlock translated;
     translated.hostEntry = hostEntry;
     translated.entryBlock = entryBlock;
+    translated.rangeStart = rangeStart;
+    translated.rangeEnd = rangeEnd;
+    if (rangeStart == 0)
+    {
+        translated.rangeStart = (uint64_t)blockAddress;
+    }
+    if (rangeEnd == 0)
+    {
+        translated.rangeEnd = (uint64_t)blockAddress + 4;
+    }
+    if (translated.rangeEnd <= translated.rangeStart || (uint64_t)blockAddress < translated.rangeStart ||
+        (uint64_t)blockAddress >= translated.rangeEnd)
+    {
+        return Result::DecodeFailed;
+    }
 
+    std::lock_guard<std::mutex> blockGuard(state->blockMutex);
     std::lock_guard<std::mutex> guard(state->translatedMutex);
+    state->codeLowAddress = std::min(state->codeLowAddress, translated.rangeStart);
+    state->codeHighAddress = std::max(state->codeHighAddress, translated.rangeEnd);
+    for (uint64_t page = translated.rangeStart / state->pageBytes; page <= (translated.rangeEnd - 1) / state->pageBytes; ++page)
+    {
+        state->codePages.insert(page);
+    }
     state->translatedBlocks[(uint64_t)blockAddress] = translated;
     state->hasTranslatedBlocks.store(true, std::memory_order_release);
 
@@ -2768,10 +2904,41 @@ static uint64_t InvalidateRange(GuestRuntimeState* state, uint64_t start, uint64
     std::lock_guard<std::mutex> guard(state->blockMutex);
     uint64_t dropped = 0;
 
-    if (end <= state->codeLowAddress || start >= state->codeHighAddress) return dropped;
+    if (end <= start || end <= state->codeLowAddress || start >= state->codeHighAddress)
+    {
+        return dropped;
+    }
+
+    bool touchesCode = false;
+    uint64_t lastPage = (std::min(end, state->codeHighAddress) - 1) / state->pageBytes;
+    for (uint64_t page = std::max(start, state->codeLowAddress) / state->pageBytes; page <= lastPage && !touchesCode; ++page)
+    {
+        touchesCode = state->codePages.contains(page);
+    }
+    if (!touchesCode)
+    {
+        return dropped;
+    }
 
     std::atomic_ref<uint64_t>(state->invalidationEpoch).fetch_add(1, std::memory_order_acq_rel);
     Bump(state->statistics.codeInvalidations);
+
+    {
+        std::lock_guard<std::mutex> translatedGuard(state->translatedMutex);
+        for (auto entry = state->translatedBlocks.begin(); entry != state->translatedBlocks.end();)
+        {
+            const auto& block = entry->second;
+            if (block.rangeEnd <= start || end <= block.rangeStart)
+            {
+                ++entry;
+            }
+            else
+            {
+                entry = state->translatedBlocks.erase(entry);
+                ++dropped;
+            }
+        }
+    }
 
     for (auto entry = state->blocks.begin(); entry != state->blocks.end();)
     {

@@ -1,14 +1,18 @@
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "GuestLibc/GuestLibc.hpp"
 #include "GuestLibc/HostBridge.hpp"
 #include "Platform/DeviceIdentity.hpp"
+#include "Settings/Settings.hpp"
 
 static int failures = 0;
 
@@ -210,6 +214,13 @@ static void CheckOpenFlags()
     Expect(descriptor >= 0, "a guest can open a directory with its own O_DIRECTORY value");
     if (descriptor >= 0) close(descriptor);
 
+    void* directory = HostBridge::OpenDirectory(base);
+    Expect(directory && HostBridge::DirectoryDescriptor(directory) >= 0, "dirfd returns the directory's descriptor");
+    if (directory)
+    {
+        HostBridge::CloseDirectory(directory);
+    }
+
     rmdir(base);
 }
 
@@ -253,6 +264,153 @@ static void CheckClassification()
     Expect(HostBridge::ClassifyDouble(0.0) == GUEST_CLASS_ZERO, "zero classifies with bionic's FP_ZERO value");
     Expect(HostBridge::ClassifyNarrow(__builtin_nanf("")) == GUEST_CLASS_NOT_A_NUMBER, "NaN classifies with bionic's FP_NAN value");
     Expect(HostBridge::IsInfinite(-__builtin_inf()) == -1, "negative infinity reports its sign");
+}
+
+static std::string FakeGuestMaps(void* context)
+{
+    return "70000000-70001000 r-xp 00000000 00:00 0 " + *(const std::string*)context + "\n";
+}
+
+static void CheckGuestMaps(const std::string& libraryPath)
+{
+    HostBridge::SetMapsProvider(&FakeGuestMaps, (void*)&libraryPath);
+
+    FILE* stream = (FILE*)HostBridge::OpenStream("/proc/self/maps", "r");
+    char line[128]{};
+    Expect(stream && fgets(line, sizeof(line), stream) && strstr(line, libraryPath.c_str()), "maps streams describe guest libraries");
+    if (stream)
+    {
+        HostBridge::CloseStream(stream);
+    }
+
+    int descriptor = HostBridge::OpenFile("/proc/self/maps", O_RDONLY, 0);
+    memset(line, 0, sizeof(line));
+    Expect(descriptor >= 0 && read(descriptor, line, sizeof(line) - 1) > 0 && strstr(line, libraryPath.c_str()),
+           "maps descriptors describe guest libraries");
+    if (descriptor >= 0)
+    {
+        close(descriptor);
+    }
+
+    HostBridge::SetMapsProvider(nullptr, nullptr);
+}
+
+struct AndroidAddressInfo
+{
+    int flags;
+    int family;
+    int type;
+    int protocol;
+    uint32_t length;
+    char* canonical;
+    sockaddr* address;
+    AndroidAddressInfo* next;
+};
+
+static_assert(offsetof(AndroidAddressInfo, address) == 32);
+
+static constexpr int ANDROID_AI_NUMERICHOST_NUMERICSERV = 12;
+
+static uint64_t CallGuest(GuestRuntime::Instance& instance, const char* name, std::initializer_list<uint64_t> arguments)
+{
+    GuestState::GuestAddress stub{};
+    GuestState::Registers registers{};
+    int index = 0;
+    for (uint64_t argument : arguments)
+    {
+        registers.general[index] = argument;
+        index++;
+    }
+
+    AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(instance);
+    Expect(AbiBridge::LookupGuestStub(registry, name, stub) == AbiBridge::Result::Ok, "network symbol resolves");
+    Expect(AbiBridge::CallHostFromGuest(registry, stub, registers, GuestRuntime::Memory(instance)) == AbiBridge::Result::Ok,
+           "network guest call succeeds");
+    return registers.general[0];
+}
+
+static void CheckLoopbackConnection(GuestRuntime::Instance& instance, int guest)
+{
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    bool listening = bind(server, (sockaddr*)&address, sizeof(address)) == 0 && listen(server, 1) == 0 &&
+                     getsockname(server, (sockaddr*)&address, &length) == 0;
+    Expect(guest >= 0 && listening, "loopback server and guest socket start");
+
+    AndroidAddressInfo hints{};
+    hints.flags = ANDROID_AI_NUMERICHOST_NUMERICSERV;
+    hints.family = AF_INET;
+    hints.type = SOCK_STREAM;
+    std::string service = std::to_string(ntohs(address.sin_port));
+    AndroidAddressInfo* resolved = nullptr;
+    uint64_t status = CallGuest(instance, "getaddrinfo", {(uint64_t)"127.0.0.1", (uint64_t)service.c_str(), (uint64_t)&hints, (uint64_t)&resolved});
+    Expect(status == 0 && resolved && resolved->address && resolved->flags == hints.flags, "getaddrinfo returns Android pointer layout and flags");
+
+    if (resolved && guest >= 0 && listening)
+    {
+        Expect(CallGuest(instance, "connect", {(uint64_t)guest, (uint64_t)resolved->address, resolved->length}) == 0,
+               "guest connects to loopback TCP server");
+        fcntl(server, F_SETFL, O_NONBLOCK);
+        int peer = accept(server, nullptr, nullptr);
+        timeval timeout{2, 0};
+        setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(guest, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+        char received[4]{};
+        Expect(CallGuest(instance, "send", {(uint64_t)guest, (uint64_t)"ping", 4, 0}) == 4 && recv(peer, received, 4, MSG_WAITALL) == 4 &&
+                   memcmp(received, "ping", 4) == 0,
+               "guest sends data to server");
+        send(peer, "pong", 4, 0);
+        Expect(CallGuest(instance, "recv", {(uint64_t)guest, (uint64_t)received, 4, MSG_WAITALL}) == 4 && memcmp(received, "pong", 4) == 0,
+               "guest receives server response");
+
+        close(peer);
+        CallGuest(instance, "freeaddrinfo", {(uint64_t)resolved});
+    }
+
+    if (guest >= 0)
+    {
+        close(guest);
+    }
+    close(server);
+}
+
+static void CheckNetworking(bool enabled)
+{
+    if (enabled)
+    {
+        Settings::Set("network", "1");
+    }
+    else
+    {
+        Settings::Set("network", "0");
+    }
+
+    GuestRuntime::Instance instance;
+    Expect(GuestRuntime::Create({}, instance) == GuestRuntime::Result::Ok, "network test runtime starts");
+    Expect(GuestLibc::RegisterAll(instance) == GuestLibc::Result::Ok, "network libc registers");
+
+    int guest = (int)CallGuest(instance, "socket", {AF_INET, SOCK_STREAM, 0});
+    char interfaceName[16]{};
+    uint64_t interfaceIndex = CallGuest(instance, "if_nametoindex", {(uint64_t)"lo"});
+    Expect(interfaceIndex && CallGuest(instance, "if_indextoname", {interfaceIndex, (uint64_t)interfaceName}) == (uint64_t)interfaceName &&
+               strcmp(interfaceName, "lo") == 0,
+           "network interface index converts back to its name");
+
+    if (enabled)
+    {
+        CheckLoopbackConnection(instance, guest);
+    }
+    else
+    {
+        Expect(guest == -1, "sockets remain denied without --network");
+    }
+
+    GuestRuntime::Destroy(instance);
+    Settings::Unset("network");
 }
 
 int main()
@@ -300,7 +458,10 @@ int main()
     CheckOpenFlags();
     CheckEventPoll();
     CheckSystemDescription();
+    CheckGuestMaps("/data/app/guest/lib/arm64/libexample.so");
     CheckClassification();
+    CheckNetworking(false);
+    CheckNetworking(true);
 
     printf("%s: %d checks failed\n", failures == 0 ? "guestlibc-unit PASSED" : "guestlibc-unit FAILED", failures);
     return failures == 0 ? 0 : 1;

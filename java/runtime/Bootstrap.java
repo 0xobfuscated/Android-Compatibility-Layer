@@ -70,6 +70,10 @@ public final class Bootstrap
         ClassLoader loader = Bootstrap.class.getClassLoader();
 
         installCrashLogger();
+        if (Settings.enabled("network"))
+        {
+            NetworkSecurity.installHostTrust();
+        }
 
         TextMeasurers.install(new NativeTextMeasurer());
 
@@ -473,6 +477,13 @@ public final class Bootstrap
                     if (root.dispatchPanelKey(event)) return;
                     if (windowCallbackOf(target).dispatchKeyEvent(event)) return;
 
+                    if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.isCtrlPressed()
+                        && event.getRepeatCount() == 0 && !android.view.KeyEvent.isModifierKey(event.getKeyCode())
+                        && windowCallbackOf(target).dispatchKeyShortcutEvent(event))
+                    {
+                        return;
+                    }
+
                     if (event.getKeyCode() != android.view.KeyEvent.KEYCODE_BACK) return;
                     if (event.getAction() != android.view.KeyEvent.ACTION_UP) return;
 
@@ -510,6 +521,23 @@ public final class Bootstrap
         root.start();
         if (Looper.getMainLooper() != null) Looper.loop();
         Log.i(TAG, "main loop finished after " + root.getFramesDrawn() + " frames");
+
+        if (window.isCloseRequested())
+        {
+            Thread closeDeadline = new Thread(() -> {
+                try
+                {
+                    Thread.sleep(3000);
+                }
+                catch (InterruptedException interrupted)
+                {
+                    return;
+                }
+                Runtime.getRuntime().halt(0);
+            }, "window-close-deadline");
+            closeDeadline.setDaemon(true);
+            closeDeadline.start();
+        }
 
         try
         {

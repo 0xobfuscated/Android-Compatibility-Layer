@@ -267,7 +267,11 @@ static llvm::Function* BuildFunctionInto(llvm::LLVMContext& context, llvm::Modul
     lowering.runtime = entry->getArg(1);
     lowering.status = entry->getArg(2);
     lowering.entryBlock = entryBlock;
-    lowering.moduleFunctions = moduleFunctions;
+    lowering.moduleFunctions = nullptr;
+    if (configuration.directCalls)
+    {
+        lowering.moduleFunctions = moduleFunctions;
+    }
     lowering.directMemoryAccess = configuration.directMemoryAccess;
     lowering.traceBlocks = configuration.traceBlocks;
     lowering.reportForeignAccess = configuration.reportForeignAccess;

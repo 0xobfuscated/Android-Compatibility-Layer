@@ -2,20 +2,18 @@ package android.os;
 
 public final class SystemClock
 {
-    private static final long BOOT_NANOS = System.nanoTime();
-
     private SystemClock()
     {
     }
 
     public static long uptimeMillis()
     {
-        return (System.nanoTime() - BOOT_NANOS) / 1000000L;
+        return System.nanoTime() / 1000000L;
     }
 
     public static long uptimeNanos()
     {
-        return System.nanoTime() - BOOT_NANOS;
+        return System.nanoTime();
     }
 
     public static long elapsedRealtime()

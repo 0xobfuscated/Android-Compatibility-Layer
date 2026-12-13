@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "ImageCodec/ImageCodec.hpp"
@@ -71,8 +72,7 @@ static jboolean BitmapMeasure(JNIEnv* env, jclass, jbyteArray data, jint offset,
 static jlong BitmapCreate(JNIEnv*, jclass, jint width, jint height)
 {
     if (width <= 0 || height <= 0) return 0;
-    if (static_cast<uint32_t>(width) > Rasterizer::MAX_DIMENSION) return 0;
-    if (static_cast<uint32_t>(height) > Rasterizer::MAX_DIMENSION) return 0;
+    if (!Rasterizer::FitsSurface(static_cast<uint32_t>(width), static_cast<uint32_t>(height))) return 0;
 
     BitmapHandle* bitmap = new BitmapHandle();
 
@@ -249,6 +249,44 @@ static void BitmapCloseCanvas(JNIEnv*, jclass, jlong handle)
     delete canvas;
 }
 
+static jlong BitmapPixelAddress(JNIEnv*, jclass, jlong handle)
+{
+    BitmapHandle* bitmap = FrameworkJniBitmapFrom(handle);
+    if (!bitmap)
+    {
+        return 0;
+    }
+    return reinterpret_cast<jlong>(bitmap->surface.pixels);
+}
+
+static jint BitmapStride(JNIEnv*, jclass, jlong handle)
+{
+    BitmapHandle* bitmap = FrameworkJniBitmapFrom(handle);
+    if (!bitmap)
+    {
+        return 0;
+    }
+    return static_cast<jint>(bitmap->surface.stride);
+}
+
+static void BitmapSwapRedBlue(JNIEnv*, jclass, jlong handle)
+{
+    BitmapHandle* bitmap = FrameworkJniBitmapFrom(handle);
+    if (!bitmap || !bitmap->surface.pixels)
+    {
+        return;
+    }
+
+    for (uint32_t y = 0; y < bitmap->surface.height; ++y)
+    {
+        uint8_t* row = bitmap->surface.pixels + static_cast<size_t>(y) * bitmap->surface.stride;
+        for (uint32_t x = 0; x < bitmap->surface.width; ++x)
+        {
+            std::swap(row[x * 4], row[x * 4 + 2]);
+        }
+    }
+}
+
 static const JNINativeMethod BITMAP_METHODS[] = {
     {"nativeOpenCanvas", "(J)J", reinterpret_cast<void*>(&BitmapOpenCanvas)},
     {"nativeCloseCanvas", "(J)V", reinterpret_cast<void*>(&BitmapCloseCanvas)},
@@ -264,6 +302,9 @@ static const JNINativeMethod BITMAP_METHODS[] = {
     {"nativeReadPixels", "(J[IIIIIII)V", reinterpret_cast<void*>(&BitmapReadPixels)},
     {"nativeWritePixels", "(J[IIIIIII)V", reinterpret_cast<void*>(&BitmapWritePixels)},
     {"nativeErase", "(JI)V", reinterpret_cast<void*>(&BitmapErase)},
+    {"nativePixelAddress", "(J)J", reinterpret_cast<void*>(&BitmapPixelAddress)},
+    {"nativeStride", "(J)I", reinterpret_cast<void*>(&BitmapStride)},
+    {"nativeSwapRedBlue", "(J)V", reinterpret_cast<void*>(&BitmapSwapRedBlue)},
 };
 
 const JNINativeMethod* FrameworkJniBitmapMethods(int& count)

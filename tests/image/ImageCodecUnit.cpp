@@ -117,6 +117,29 @@ static void CheckDetection()
     Expect(ImageCodec::Detect(nullptr, 0) == ImageCodec::Format::Unknown, "no bytes at all is not claimed");
 }
 
+static void CheckGif()
+{
+    const uint8_t gif[] = {0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x03, 0x00, 0x02, 0x00, 0x81, 0x00, 0x00, 0xff, 0x00, 0x00,
+                           0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x0a, 0x14, 0x1e, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01,
+                           0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x08, 0x09, 0x00, 0x01, 0x04,
+                           0x10, 0x30, 0x20, 0x00, 0x80, 0x80, 0x00, 0x3b};
+
+    Expect(ImageCodec::Detect(gif, sizeof(gif)) == ImageCodec::Format::Gif, "a gif is recognised by its signature");
+
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Expect(ImageCodec::MeasureOnly(gif, sizeof(gif), width, height) == ImageCodec::Result::Ok && width == 3 && height == 2,
+           "a gif measures to its logical screen");
+
+    ImageCodec::Image image;
+    Expect(ImageCodec::Decode(gif, sizeof(gif), image) == ImageCodec::Result::Ok, "a gif decodes");
+    Expect(image.hasAlpha, "a gif with a transparent index has alpha");
+    Expect(PixelAt(image, 0, 0) == 0xFFFF0000u && PixelAt(image, 2, 0) == 0xFF0000FFu, "gif palette colours land as argb");
+    Expect(PixelAt(image, 0, 1) == 0xFF0A141Eu && PixelAt(image, 2, 1) == 0xFFFF0000u, "the second gif row decodes");
+    Expect(PixelAt(image, 1, 0) == 0 && PixelAt(image, 1, 1) == 0, "the transparent index stays clear");
+    ImageCodec::Release(image);
+}
+
 static void CheckOpaquePng()
 {
     std::vector<uint8_t> encoded;
@@ -312,6 +335,7 @@ int main()
     CheckJpeg();
     CheckMeasuring();
     CheckRefusals();
+    CheckGif();
 
     if (failures != 0)
     {

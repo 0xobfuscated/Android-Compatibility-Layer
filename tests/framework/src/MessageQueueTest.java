@@ -123,6 +123,33 @@ public class MessageQueueTest
         ordering.join(5000);
         check("messages dispatch in time order", "abc".contentEquals(sequence) && order[0] == 1);
 
+        final int[] serviced = {0};
+        Thread busy = new Thread(() ->
+        {
+            Looper.prepare();
+            Looper.myQueue().setPoller(new runtime.Poller()
+            {
+                public void poll(long timeout)
+                {
+                    serviced[0]++;
+                }
+
+                public void wake()
+                {
+                }
+            });
+            Handler inner = new Handler();
+            for (int i = 0; i < 20; i++)
+            {
+                inner.post(() -> {});
+            }
+            inner.post(() -> Looper.myLooper().quit());
+            Looper.loop();
+        });
+        busy.start();
+        busy.join(5000);
+        check("native events are serviced even while Java messages stay ready", !busy.isAlive() && serviced[0] >= 20);
+
         System.out.println(failures == 0 ? "ALL PASS" : failures + " FAILURES");
         System.exit(failures == 0 ? 0 : 1);
     }

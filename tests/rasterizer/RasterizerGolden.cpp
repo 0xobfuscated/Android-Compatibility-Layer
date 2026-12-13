@@ -109,7 +109,11 @@ static void TestDegenerate()
 {
     Rasterizer::Surface surface;
     Check("zero width is rejected", Rasterizer::CreateSurface(0, 8, surface) == Rasterizer::Result::InvalidGeometry);
-    Check("oversized is rejected", Rasterizer::CreateSurface(99999, 8, surface) == Rasterizer::Result::InvalidGeometry);
+    Check("oversized is rejected", Rasterizer::CreateSurface(99999, 99999, surface) == Rasterizer::Result::InvalidGeometry);
+
+    Rasterizer::Surface tall;
+    Check("a tall pool-shaped surface is accepted", Rasterizer::CreateSurface(1, 64800, tall) == Rasterizer::Result::Ok);
+    Rasterizer::DestroySurface(tall);
 
     Rasterizer::Surface real;
     Rasterizer::CreateSurface(8, 8, real);

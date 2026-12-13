@@ -6,6 +6,13 @@ namespace Rasterizer
 {
     inline constexpr int BYTES_PER_PIXEL = 4;
     inline constexpr uint32_t MAX_DIMENSION = 16384;
+    inline constexpr uint32_t MAX_SIDE = 1u << 24;
+
+    inline constexpr bool FitsSurface(uint32_t width, uint32_t height)
+    {
+        return width >= 1 && height >= 1 && width <= MAX_SIDE && height <= MAX_SIDE &&
+               static_cast<uint64_t>(width) * height <= static_cast<uint64_t>(MAX_DIMENSION) * MAX_DIMENSION;
+    }
     inline constexpr int MAX_STATE_DEPTH = 32;
     inline constexpr uint32_t OPAQUE_BLACK = 0xFF000000u;
 

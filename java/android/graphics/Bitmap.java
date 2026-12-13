@@ -61,6 +61,7 @@ public final class Bitmap implements Parcelable
     private static final AtomicInteger sGenerationIds = new AtomicInteger(1);
 
     private long mNativeBitmap;
+    private int mNativeLocks;
     private boolean mRecycled;
     private Config mConfig = Config.ARGB_8888;
     private int mDensity = DisplayMetrics.DENSITY_DEVICE_STABLE;
@@ -480,6 +481,37 @@ public final class Bitmap implements Parcelable
     long nativeHandle()
     {
         return mNativeBitmap;
+    }
+
+    int nativeRowBytes()
+    {
+        checkRecycled("Can't describe a recycled bitmap");
+        return nativeStride(mNativeBitmap);
+    }
+
+    long lockPixelsForNative()
+    {
+        checkRecycled("Can't lock a recycled bitmap");
+        if (mNativeLocks == 0)
+        {
+            nativeSwapRedBlue(mNativeBitmap);
+        }
+        mNativeLocks++;
+        return nativePixelAddress(mNativeBitmap);
+    }
+
+    void unlockPixelsForNative()
+    {
+        if (mNativeLocks == 0 || mRecycled)
+        {
+            return;
+        }
+        mNativeLocks--;
+        if (mNativeLocks == 0)
+        {
+            nativeSwapRedBlue(mNativeBitmap);
+        }
+        touch();
     }
 
     public int getWidth()
@@ -1174,6 +1206,12 @@ public final class Bitmap implements Parcelable
                                                  int height);
 
     private static native void nativeErase(long bitmap, int color);
+
+    private static native long nativePixelAddress(long bitmap);
+
+    private static native int nativeStride(long bitmap);
+
+    private static native void nativeSwapRedBlue(long bitmap);
 
     private static native long nativeOpenCanvas(long bitmap);
 

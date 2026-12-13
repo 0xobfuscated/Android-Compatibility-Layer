@@ -136,6 +136,14 @@ int main()
         Expect(centre == 0xFF204080u, "the resized buffer can be drawn into");
     }
 
+    WaylandClient::Surface overlay;
+    Expect(WaylandClient::CreateOverlay(connection, surface, overlay) == WaylandClient::Result::Ok,
+           "a transparent child surface can be placed above guest rendering");
+    Expect(overlay.subsurface != nullptr && overlay.shellSurface == nullptr, "the overlay has a subsurface role, not a second window");
+    Expect(PoolHolds(overlay, 320, 240), "overlay buffers match the parent window");
+    Expect(WaylandClient::Resize(connection, overlay, 480, 320) == WaylandClient::Result::Ok && PoolHolds(overlay, 480, 320),
+           "overlay buffers can follow a resized window");
+    WaylandClient::DestroySurface(overlay);
     WaylandClient::DestroySurface(surface);
     WaylandClient::Disconnect(connection);
 

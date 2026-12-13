@@ -160,7 +160,8 @@ namespace GuestRuntime
     Result StartThread(Instance& instance, GuestState::GuestAddress entryAddress, uint64_t argument, uint64_t& handle);
     Result JoinThread(Instance& instance, uint64_t handle, uint64_t& returnValue);
 
-    Result RegisterTranslatedBlock(Instance& instance, GuestState::GuestAddress blockAddress, void* hostEntry, uint32_t entryBlock);
+    Result RegisterTranslatedBlock(Instance& instance, GuestState::GuestAddress blockAddress, void* hostEntry, uint32_t entryBlock,
+                                   uint64_t rangeStart = 0, uint64_t rangeEnd = 0);
 
     void InvalidateBlocks(Instance& instance, GuestState::GuestAddress address, uint64_t length);
 

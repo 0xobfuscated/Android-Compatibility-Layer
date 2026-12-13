@@ -6,6 +6,8 @@
 
 namespace HostBridge
 {
+    using MapsProvider = std::string (*)(void*);
+    void SetMapsProvider(MapsProvider provider, void* context);
     void* AllocateBytes(uint64_t size);
     void* AllocateZeroed(uint64_t count, uint64_t size);
     void* ResizeAllocation(void* block, uint64_t size);
@@ -217,12 +219,15 @@ namespace HostBridge
     int32_t RemoveEntry(const char* path);
     int32_t RenamePath(const char* from, const char* to);
     int32_t CreateDirectory(const char* path, int32_t mode);
+    int32_t CreateFifo(const char* path, int32_t mode);
     int32_t RemoveDirectory(const char* path);
     void* OpenDirectory(const char* path);
+    int32_t DirectoryDescriptor(void* directory);
     void* ReadDirectory(void* directory);
     int32_t CloseDirectory(void* directory);
     int32_t TruncatePath(const char* path, int64_t length);
     int32_t TruncateDescriptor(int32_t descriptor, int64_t length);
+    int32_t AllocateDescriptorSpace(int32_t descriptor, int64_t offset, int64_t length);
     int32_t ChangeMode(const char* path, int32_t mode);
     int32_t ChangeDescriptorMode(int32_t descriptor, int32_t mode);
     int32_t CreateSymbolicLink(const char* target, const char* path);
@@ -352,6 +357,7 @@ namespace HostBridge
     const char* AddressToText(int32_t family, const void* address, char* buffer, uint32_t size);
     int32_t AddressFromTextInto(int32_t family, const char* text, void* address);
     uint32_t InterfaceIndex(const char* name);
+    char* InterfaceName(uint32_t index, char* name);
 
     int32_t DecompressInitialize(void* stream, int32_t windowBits, const char* version, int32_t size);
     int32_t Decompress(void* stream, int32_t flush);

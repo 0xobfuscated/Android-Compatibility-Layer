@@ -19,7 +19,8 @@ namespace ImageCodec
         Unknown,
         Png,
         Jpeg,
-        Webp
+        Webp,
+        Gif
     };
 
     inline constexpr uint32_t MAX_DIMENSION = 16384;

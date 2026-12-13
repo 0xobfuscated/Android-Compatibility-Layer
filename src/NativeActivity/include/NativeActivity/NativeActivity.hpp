@@ -80,6 +80,7 @@ namespace NativeActivity
     Result RegisterWindowFunctions(GuestRuntime::Instance& runtime);
 
     Result RegisterAudioFunctions(GuestRuntime::Instance& runtime);
+    Result RegisterOpenSlFunctions(GuestRuntime::Instance& runtime);
     Result RegisterAssetFunctions(GuestRuntime::Instance& runtime, const Apk::Package& package);
     void PrepareLooper();
     bool ServiceLooper();

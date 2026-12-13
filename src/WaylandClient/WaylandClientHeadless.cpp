@@ -8,12 +8,12 @@ WaylandClient::Result WaylandClient::Connect(Connection&)
 void WaylandClient::Disconnect(Connection&)
 {
 }
-WaylandClient::Result WaylandClient::CreateSurface(Connection&, uint32_t, uint32_t, const char*, Surface&)
+WaylandClient::Result WaylandClient::CreateSurface(Connection&, uint32_t, uint32_t, const char*, Surface&, const char*)
 {
     return Result::NotConnected;
 }
 
-WaylandClient::Result WaylandClient::CreateHostedSurface(Connection&, uint32_t, uint32_t, const char*, Surface&)
+WaylandClient::Result WaylandClient::CreateHostedSurface(Connection&, uint32_t, uint32_t, const char*, Surface&, const char*)
 {
     return Result::NotConnected;
 }
@@ -23,6 +23,11 @@ void WaylandClient::DestroySurface(Surface&)
 }
 
 WaylandClient::Result WaylandClient::SetTitle(Surface&, const char*)
+{
+    return Result::NotConnected;
+}
+
+WaylandClient::Result WaylandClient::CreateOverlay(Connection&, Surface&, Surface&)
 {
     return Result::NotConnected;
 }
@@ -43,6 +48,16 @@ void WaylandClient::DestroyExternalBuffer(wl_buffer*)
 }
 
 WaylandClient::Result WaylandClient::PresentExternal(Connection&, Surface&, wl_buffer*, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+    return Result::NotConnected;
+}
+
+WaylandClient::Result WaylandClient::HideSurface(Connection&, Surface&)
+{
+    return Result::NotConnected;
+}
+
+WaylandClient::Result WaylandClient::DispatchQueued(Connection&)
 {
     return Result::NotConnected;
 }
@@ -151,4 +166,19 @@ const char* WaylandClient::ResultName(Result result)
     }
 
     return "Unknown";
+}
+
+bool WaylandClient::SetClipboardText(Connection&, const std::string&)
+{
+    return false;
+}
+
+bool WaylandClient::ClipboardText(Connection&, std::string&)
+{
+    return false;
+}
+
+bool WaylandClient::ClearClipboard(Connection&)
+{
+    return false;
 }

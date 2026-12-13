@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace ControlChannel
 {
@@ -22,6 +24,8 @@ namespace ControlChannel
     inline constexpr uint32_t MAX_TEXT_BYTES = 512;
     inline constexpr uint32_t MAX_TAG_BYTES = 64;
     inline constexpr uint32_t PHASE_COUNT = 4;
+    inline constexpr size_t MAX_CLIPBOARD_BYTES = 16u << 20;
+    inline constexpr int CLIPBOARD_TIMEOUT_MILLIS = 2000;
 
     enum class Result : uint8_t
     {
@@ -59,13 +63,22 @@ namespace ControlChannel
         Log,
         GuestPresents,
         LaunchPackage,
-        Exit
+        Exit,
+        SetClipboard,
+        ReadClipboard
     };
 
     enum class InputKind : uint8_t
     {
         Touch,
         Key
+    };
+
+    enum class FrameLayer : uint8_t
+    {
+        Guest,
+        Window,
+        Overlay
     };
 
     enum class BufferKind : uint8_t
@@ -137,6 +150,7 @@ namespace ControlChannel
         uint64_t sequence;
         uint64_t frameTimeNanos;
         bool hasFence;
+        FrameLayer layer;
     };
 
     struct BufferReleasedPayload
@@ -216,6 +230,11 @@ namespace ControlChannel
         int32_t status;
     };
 
+    struct ClipboardPayload
+    {
+        bool hasText;
+    };
+
     union Payload
     {
         HelloPayload hello;
@@ -234,6 +253,7 @@ namespace ControlChannel
         LogPayload log;
         LaunchPackagePayload launchPackage;
         ExitPayload exit;
+        ClipboardPayload clipboard;
     };
 
     struct Message
@@ -264,6 +284,9 @@ namespace ControlChannel
 
     void Prepare(Message& message, MessageKind kind);
     bool CopyText(char* destination, uint32_t capacity, const char* source);
+
+    bool WriteAll(int fileDescriptor, const void* data, size_t sizeBytes, int timeoutMillis);
+    bool ReadAll(int fileDescriptor, std::string& data, size_t maxBytes, int timeoutMillis);
 
     bool PeerHasGone(Endpoint& endpoint);
 

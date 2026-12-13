@@ -16,12 +16,15 @@ static constexpr int MINIMUM_LOWERING_CASES = 12;
 struct LoweringCase
 {
     const char* name;
-    uint32_t code[6];
+    uint32_t code[8];
     int codeWords;
     uint64_t general[4];
 };
 
 static const LoweringCase LOWERING_CASES[] = {
+    {"scalar_indexed_fma_and_high_lane_moves",
+     {0x9e670020u, 0x9e670041u, 0x9eaf0060u, 0x9eae0004u, 0x5f801032u, 0x5fa05033u, 0x5f801834u, 0x5fa01835u},
+     8, {0, 0x400000003f800000ull, 0x3f80000040000000ull, 0x40a0000040800000ull}},
     {"w_register_write_zeroes_upper", {0x92800002u, 0x0B020043u, 0xAA0303E0u}, 3, {0, 0, 0, 0}},
     {"w_add_overflows_32_bits", {0x0B010000u, 0xAA0003E0u}, 2, {0xFFFFFFFFull, 0xFFFFFFFFull, 0, 0}},
     {"w_sub_borrows_into_upper", {0x4B010000u, 0xAA0003E0u}, 2, {0, 1, 0, 0}},

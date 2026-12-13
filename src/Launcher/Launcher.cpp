@@ -76,7 +76,7 @@ void Launcher::PrintUsage(const char* program)
     fprintf(stderr, "  --decorated   give the window the desktop's own title bar; the default\n");
     fprintf(stderr, "  --undecorated a bare window with no title bar\n");
     fprintf(stderr, "  --fullscreen  ask the compositor for the whole output\n");
-    fprintf(stderr, "  --aot         translate every arm64 image before the app starts, the default\n");
+    fprintf(stderr, "  --aot         precompile native images, with JIT fallback for gaps and patches (default)\n");
     fprintf(stderr, "  --jit         translate nothing ahead of time: interpret guest code, then compile hot regions as it runs\n");
     fprintf(stderr, "                tune with --setting %s=N (default %llu), %s=N, %s=baseline|optimized, %s=0|1, %s=N (default %llu)\n",
             JIT_THRESHOLD_SETTING, (unsigned long long)DEFAULT_JIT_THRESHOLD, JIT_REGION_BYTES_SETTING, JIT_TIER_SETTING,
@@ -976,6 +976,15 @@ static void AddPathIfPresent(std::vector<std::string>& paths, const std::string&
     paths.push_back(path);
 }
 
+static void AddResolverPath(std::vector<std::string>& paths)
+{
+    char resolved[PATH_MAX];
+    if (realpath("/etc/resolv.conf", resolved))
+    {
+        AddPathIfPresent(paths, resolved);
+    }
+}
+
 static std::string SharedLibraryJar(const std::string& frameworkJar, const std::string& library)
 {
     size_t slash = frameworkJar.find_last_of('/');
@@ -1139,6 +1148,10 @@ static void IsolateThisProcess(const Launcher::Options& options)
 
     AddPathIfPresent(isolation.readablePaths, "/usr");
     AddPathIfPresent(isolation.readablePaths, "/etc");
+    if (options.network)
+    {
+        AddResolverPath(isolation.readablePaths);
+    }
     AddPathIfPresent(isolation.readablePaths, "/sys");
     AddPathIfPresent(isolation.readablePaths, RUNTIME_DEFAULT_FONT_DIR);
 
@@ -1413,6 +1426,10 @@ static void ConfineThisProcess(const Launcher::Options& options, const std::stri
 
     AddPathIfPresent(policy.readablePaths, "/usr");
     AddPathIfPresent(policy.readablePaths, "/etc");
+    if (options.network)
+    {
+        AddResolverPath(policy.readablePaths);
+    }
     AddPathIfPresent(policy.readablePaths, "/sys/module");
     AddPathIfPresent(policy.readablePaths, "/sys/devices");
     AddPathIfPresent(policy.readablePaths, "/proc");
@@ -2338,10 +2355,10 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
         guestConfiguration.stubUnresolvedSymbols = true;
         guestConfiguration.traceGuest = options.traceJni;
 
-        if (options.aheadOfTime)
+        const char* required = Settings::Lookup(REQUIRE_TRANSLATED_SETTING);
+        if (options.aheadOfTime && required != nullptr && strcmp(required, "0") != 0)
         {
-            const char* required = Settings::Lookup(REQUIRE_TRANSLATED_SETTING);
-            guestConfiguration.requireTranslated = required == nullptr || strcmp(required, "0") != 0;
+            guestConfiguration.requireTranslated = true;
         }
         else
         {
@@ -2363,7 +2380,7 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
 
             fprintf(stderr,
                     "[launcher] guest code is interpreted until a block has run %llu time(s), then compiled %s in regions of up to %llu "
-                    "bytes at the %s tier; nothing is translated ahead of time\n",
+                    "bytes at the %s tier for code without an ahead-of-time entry\n",
                     (unsigned long long)guestConfiguration.recompileThreshold, compiledWhere.c_str(),
                     (unsigned long long)guestConfiguration.recompileRegionBytes, LlvmBackend::TierName(guestConfiguration.tier));
         }
@@ -2415,7 +2432,10 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
 #endif
 
         NativeActivity::RegisterWindowFunctions(guest);
-        NativeActivity::RegisterAudioFunctions(guest);
+        if (NativeActivity::RegisterAudioFunctions(guest) != NativeActivity::Result::Ok)
+        {
+            fprintf(stderr, "[launcher] cannot register guest audio functions\n");
+        }
         NativeActivity::RegisterAssetFunctions(guest, package);
         OpenProgressChannel();
         StartShellWatchdog();

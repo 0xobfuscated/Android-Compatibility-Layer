@@ -19,14 +19,17 @@
 #include <ctime>
 #include <cwchar>
 #include <cwctype>
+#include <elf.h>
 #include <locale.h>
 #include <map>
+#include <netdb.h>
 #include <sched.h>
 #include <signal.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -156,6 +159,160 @@ static bool ReadGuestString(const GuestState::MemoryAccessor& memory, uint64_t a
     }
 
     return false;
+}
+
+static bool NetworkEnabled()
+{
+    const char* value = Settings::Lookup("network");
+    return value && strcmp(value, "1") == 0;
+}
+
+static std::mutex addressInfoMutex;
+static std::map<uint64_t, std::vector<std::pair<addrinfo*, addrinfo>>> addressInfoResults;
+
+static int HostAddressInfoFlags(int guestFlags)
+{
+    int flags = guestFlags & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST);
+    if (guestFlags & 0x8)
+    {
+        flags |= AI_NUMERICSERV;
+    }
+    if (guestFlags & 0x100)
+    {
+        flags |= AI_ALL;
+    }
+    if (guestFlags & 0x400)
+    {
+        flags |= AI_ADDRCONFIG;
+    }
+    if (guestFlags & 0xa00)
+    {
+        flags |= AI_V4MAPPED;
+    }
+    return flags;
+}
+
+static uint64_t GuestAddressInfoStatus(int status)
+{
+    switch (status)
+    {
+        case 0: return 0;
+        case EAI_AGAIN: return 2;
+        case EAI_BADFLAGS: return 3;
+        case EAI_FAIL: return 4;
+        case EAI_FAMILY: return 5;
+        case EAI_MEMORY: return 6;
+        case EAI_NONAME: return 8;
+        case EAI_SERVICE: return 9;
+        case EAI_SOCKTYPE: return 10;
+        default: return 11;
+    }
+}
+
+static AbiBridge::Result ResolveAddressHandler(void*, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    std::string node;
+    std::string service;
+    const char* nodeName = nullptr;
+    const char* serviceName = nullptr;
+    addrinfo hints{};
+    addrinfo* hostHints = nullptr;
+    int flags = 0;
+
+    if (registers.general[0])
+    {
+        if (!ReadGuestString(memory, registers.general[0], 1025, node))
+        {
+            return AbiBridge::Result::MalformedArguments;
+        }
+        nodeName = node.c_str();
+    }
+
+    if (registers.general[1])
+    {
+        if (!ReadGuestString(memory, registers.general[1], 256, service))
+        {
+            return AbiBridge::Result::MalformedArguments;
+        }
+        serviceName = service.c_str();
+    }
+
+    if (registers.general[2])
+    {
+        if (!memory.Read(memory.context, (GuestState::GuestAddress)registers.general[2], &hints, sizeof(hints)))
+        {
+            return AbiBridge::Result::MalformedArguments;
+        }
+
+        flags = hints.ai_flags;
+        if (flags & ~0xf0f)
+        {
+            registers.general[0] = GuestAddressInfoStatus(EAI_BADFLAGS);
+            return AbiBridge::Result::Ok;
+        }
+
+        hints.ai_flags = HostAddressInfoFlags(flags);
+        hints.ai_addr = nullptr;
+        hints.ai_canonname = nullptr;
+        hints.ai_next = nullptr;
+        hostHints = &hints;
+    }
+
+    addrinfo* result = nullptr;
+    int status = getaddrinfo(nodeName, serviceName, hostHints, &result);
+    if (Settings::Tracing("network"))
+    {
+        fprintf(stderr, "[network] getaddrinfo node=%s service=%s family=%d type=%d protocol=%d flags=%x -> %d\n", node.c_str(),
+                service.c_str(), hints.ai_family, hints.ai_socktype, hints.ai_protocol, flags, status);
+    }
+
+    uint64_t out = (uint64_t)result;
+    if (!memory.Write(memory.context, (GuestState::GuestAddress)registers.general[3], &out, sizeof(out)))
+    {
+        if (result)
+        {
+            freeaddrinfo(result);
+        }
+        return AbiBridge::Result::MalformedArguments;
+    }
+
+    if (result)
+    {
+        std::vector<std::pair<addrinfo*, addrinfo>> originals;
+        for (addrinfo* item = result; item; item = item->ai_next)
+        {
+            originals.emplace_back(item, *item);
+
+            char* name = item->ai_canonname;
+            item->ai_canonname = (char*)item->ai_addr;
+            item->ai_addr = (sockaddr*)name;
+            item->ai_flags = flags;
+        }
+
+        std::lock_guard<std::mutex> guard(addressInfoMutex);
+        addressInfoResults.emplace(out, std::move(originals));
+    }
+
+    registers.general[0] = GuestAddressInfoStatus(status);
+    return AbiBridge::Result::Ok;
+}
+
+static AbiBridge::Result FreeAddressHandler(void*, GuestState::Registers& registers, const GuestState::MemoryAccessor&)
+{
+    std::lock_guard<std::mutex> guard(addressInfoMutex);
+    auto found = addressInfoResults.find(registers.general[0]);
+    if (found == addressInfoResults.end())
+    {
+        return AbiBridge::Result::Ok;
+    }
+
+    for (const auto& item : found->second)
+    {
+        *item.first = item.second;
+    }
+    freeaddrinfo(found->second.front().first);
+    addressInfoResults.erase(found);
+    return AbiBridge::Result::Ok;
 }
 
 static GuestLibc::Result MarshalVarargs(const GuestLibc::FormatPlan& plan, GuestVarargs& source, MarshalledCall& call)
@@ -1884,6 +2041,16 @@ static void* GuestMemmoveChecked(void* destination, const void* source, size_t l
     return memmove(destination, source, length);
 }
 
+static double GuestNan(const char* tag)
+{
+    return nan(tag);
+}
+
+static float GuestNanFloat(const char* tag)
+{
+    return nanf(tag);
+}
+
 static size_t GuestStrlenChecked(const char* text, size_t capacity)
 {
     size_t length = strlen(text);
@@ -1977,6 +2144,16 @@ static int64_t GuestWriteChecked(int descriptor, const void* buffer, size_t coun
     if (count > capacity) GuestFortifyFailure("__write_chk", count, capacity);
 
     return HostBridge::WriteDescriptor(descriptor, buffer, count);
+}
+
+static int64_t GuestPwriteChecked(int descriptor, const void* buffer, size_t count, int64_t offset, size_t capacity)
+{
+    if (count > capacity)
+    {
+        GuestFortifyFailure("__pwrite_chk", count, capacity);
+    }
+
+    return HostBridge::WriteDescriptorAt(descriptor, buffer, count, offset);
 }
 
 static int64_t GuestPreadChecked(int descriptor, void* buffer, size_t count, int64_t offset, size_t capacity)
@@ -2352,6 +2529,20 @@ static AbiBridge::Result ZeroedIntegerOutHandler(void*, GuestState::Registers& r
 
     if (valueOut != 0 && !memory.Write(memory.context, (GuestState::GuestAddress)valueOut, &zero, sizeof(zero)))
         return AbiBridge::Result::MalformedArguments;
+
+    registers.general[0] = 0;
+    return AbiBridge::Result::Ok;
+}
+
+static AbiBridge::Result ZeroedSizeOutHandler(void*, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    uint64_t valueOut = registers.general[1];
+    uint64_t zero = 0;
+
+    if (valueOut != 0 && !memory.Write(memory.context, (GuestState::GuestAddress)valueOut, &zero, sizeof(zero)))
+    {
+        return AbiBridge::Result::MalformedArguments;
+    }
 
     registers.general[0] = 0;
     return AbiBridge::Result::Ok;
@@ -3359,6 +3550,50 @@ static void InvalidateGuestCode(void* context, uint64_t address, uint64_t length
     GuestRuntime::InvalidateBlocks(*(GuestRuntime::Instance*)context, (GuestState::GuestAddress)address, length);
 }
 
+static std::string GuestMaps(void* context)
+{
+    auto& instance = *(GuestRuntime::Instance*)context;
+    std::vector<GuestRuntime::Module> modules;
+    GuestRuntime::DescribeModules(instance, modules);
+    const auto& memory = GuestRuntime::Memory(instance);
+    std::string maps;
+    for (const auto& module : modules)
+    {
+        for (uint64_t index = 0; index < module.programHeaderCount; ++index)
+        {
+            Elf64_Phdr header{};
+            GuestState::GuestAddress headerAddress = (GuestState::GuestAddress)(module.programHeaderAddress + index * sizeof(header));
+            if (!memory.Read(memory.context, headerAddress, &header, sizeof(header)) || header.p_type != PT_LOAD || header.p_memsz == 0)
+            {
+                continue;
+            }
+
+            char permissions[] = "---p";
+            if (header.p_flags & PF_R)
+            {
+                permissions[0] = 'r';
+            }
+            if (header.p_flags & PF_W)
+            {
+                permissions[1] = 'w';
+            }
+            if (header.p_flags & PF_X)
+            {
+                permissions[2] = 'x';
+            }
+
+            uint64_t start = (module.loadBias + header.p_vaddr) & ~uint64_t(4095);
+            uint64_t end = (module.loadBias + header.p_vaddr + header.p_memsz + 4095) & ~uint64_t(4095);
+            char line[160];
+            snprintf(line, sizeof(line), "%012llx-%012llx %s %08llx 00:00 0 ", (unsigned long long)start, (unsigned long long)end,
+                     permissions, (unsigned long long)(header.p_offset & ~uint64_t(4095)));
+            maps += line;
+            maps += module.path + "\n";
+        }
+    }
+    return maps;
+}
+
 static constexpr uint8_t GUEST_CTYPE_UPPER = 0x01;
 static constexpr uint8_t GUEST_CTYPE_LOWER = 0x02;
 static constexpr uint8_t GUEST_CTYPE_DIGIT = 0x04;
@@ -3523,6 +3758,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
     GuestRuntime::ArenaBounds(instance, guestMemoryBase, guestMemoryLength);
     HostBridge::SetGuestMemoryRange((uint64_t)guestMemoryBase, guestMemoryLength);
     HostBridge::SetCodeInvalidator(&InvalidateGuestCode, &instance);
+    HostBridge::SetMapsProvider(&GuestMaps, &instance);
 
     GuestState::GuestAddress streams{};
     if (AbiBridge::LookupGuestData(registry, "__sF", streams) != AbiBridge::Result::Ok)
@@ -3697,6 +3933,8 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"log10", (void*)&HostBridge::DecimalLogarithmOf, DoubleArgument(), {DoubleArgument()}, 1},
         {"pow", (void*)&HostBridge::PowerOf, DoubleArgument(), {DoubleArgument(), DoubleArgument()}, 2},
         {"sqrt", (void*)&HostBridge::SquareRootOf, DoubleArgument(), {DoubleArgument()}, 1},
+        {"nan", (void*)&GuestNan, DoubleArgument(), {pointer}, 1},
+        {"nanf", (void*)&GuestNanFloat, FloatArgument(), {pointer}, 1},
         {"cbrt", (void*)&HostBridge::CubeRootOf, DoubleArgument(), {DoubleArgument()}, 1},
         {"ceil", (void*)&HostBridge::RoundUp, DoubleArgument(), {DoubleArgument()}, 1},
         {"floor", (void*)&HostBridge::RoundDown, DoubleArgument(), {DoubleArgument()}, 1},
@@ -3815,12 +4053,16 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"remove", (void*)&HostBridge::RemoveEntry, integer, {pointer}, 1},
         {"rename", (void*)&HostBridge::RenamePath, integer, {pointer, pointer}, 2},
         {"mkdir", (void*)&HostBridge::CreateDirectory, integer, {pointer, integer}, 2},
+        {"mkfifo", (void*)&HostBridge::CreateFifo, integer, {pointer, integer}, 2},
         {"rmdir", (void*)&HostBridge::RemoveDirectory, integer, {pointer}, 1},
         {"opendir", (void*)&HostBridge::OpenDirectory, pointer, {pointer}, 1},
+        {"dirfd", (void*)&HostBridge::DirectoryDescriptor, integer, {pointer}, 1},
         {"readdir", (void*)&HostBridge::ReadDirectory, pointer, {pointer}, 1},
         {"closedir", (void*)&HostBridge::CloseDirectory, integer, {pointer}, 1},
         {"truncate", (void*)&HostBridge::TruncatePath, integer, {pointer, word}, 2},
         {"ftruncate", (void*)&HostBridge::TruncateDescriptor, integer, {integer, word}, 2},
+        {"posix_fallocate", (void*)&HostBridge::AllocateDescriptorSpace, integer, {integer, word, word}, 3},
+        {"posix_fallocate64", (void*)&HostBridge::AllocateDescriptorSpace, integer, {integer, word, word}, 3},
         {"chmod", (void*)&HostBridge::ChangeMode, integer, {pointer, integer}, 2},
         {"fchmod", (void*)&HostBridge::ChangeDescriptorMode, integer, {integer, integer}, 2},
         {"symlink", (void*)&HostBridge::CreateSymbolicLink, integer, {pointer, pointer}, 2},
@@ -3912,6 +4154,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"inet_ntop", (void*)&HostBridge::AddressToText, pointer, {integer, pointer, pointer, integer}, 4},
         {"inet_pton", (void*)&HostBridge::AddressFromTextInto, integer, {integer, pointer, pointer}, 3},
         {"if_nametoindex", (void*)&HostBridge::InterfaceIndex, integer, {pointer}, 1},
+        {"if_indextoname", (void*)&HostBridge::InterfaceName, pointer, {integer, pointer}, 2},
         {"inflateInit2_", (void*)&HostBridge::DecompressInitialize, integer, {pointer, integer, pointer, integer}, 4},
         {"inflate", (void*)&HostBridge::Decompress, integer, {pointer, integer}, 2},
         {"inflateEnd", (void*)&HostBridge::DecompressEnd, integer, {pointer}, 1},
@@ -3932,6 +4175,8 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"__write_chk", (void*)&GuestWriteChecked, word, {integer, pointer, word, word}, 4},
         {"__pread_chk", (void*)&GuestPreadChecked, word, {integer, pointer, word, word, word}, 5},
         {"__pread64_chk", (void*)&GuestPreadChecked, word, {integer, pointer, word, word, word}, 5},
+        {"__pwrite_chk", (void*)&GuestPwriteChecked, word, {integer, pointer, word, word, word}, 5},
+        {"__pwrite64_chk", (void*)&GuestPwriteChecked, word, {integer, pointer, word, word, word}, 5},
         {"__readlink_chk", (void*)&GuestReadlinkChecked, word, {pointer, pointer, word, word}, 4},
         {"__fgets_chk", (void*)&GuestFgetsChecked, pointer, {pointer, integer, pointer, word}, 4},
         {"__fread_chk", (void*)&GuestFreadChecked, word, {pointer, word, word, pointer, word}, 5},
@@ -4084,6 +4329,44 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         }
     }
 
+    if (NetworkEnabled())
+    {
+        const Entry networking[] = {
+            {"sendmsg", (void*)&sendmsg, word, {integer, pointer, integer}, 3},
+            {"recvmsg", (void*)&recvmsg, word, {integer, pointer, integer}, 3},
+            {"socket", (void*)&socket, integer, {integer, integer, integer}, 3},
+            {"connect", (void*)&connect, integer, {integer, pointer, integer}, 3},
+            {"bind", (void*)&bind, integer, {integer, pointer, integer}, 3},
+            {"listen", (void*)&listen, integer, {integer, integer}, 2},
+            {"accept", (void*)&accept, integer, {integer, pointer, pointer}, 3},
+            {"send", (void*)&send, word, {integer, pointer, word, integer}, 4},
+            {"recv", (void*)&recv, word, {integer, pointer, word, integer}, 4},
+            {"sendto", (void*)&sendto, word, {integer, pointer, word, integer, pointer, integer}, 6},
+            {"recvfrom", (void*)&recvfrom, word, {integer, pointer, word, integer, pointer, pointer}, 6},
+            {"shutdown", (void*)&shutdown, integer, {integer, integer}, 2},
+            {"getsockopt", (void*)&getsockopt, integer, {integer, integer, integer, pointer, pointer}, 5},
+            {"setsockopt", (void*)&setsockopt, integer, {integer, integer, integer, pointer, integer}, 5},
+            {"getsockname", (void*)&getsockname, integer, {integer, pointer, pointer}, 3},
+            {"getpeername", (void*)&getpeername, integer, {integer, pointer, pointer}, 3},
+            {"socketpair", (void*)&socketpair, integer, {integer, integer, integer, pointer}, 4},
+        };
+        for (const Entry& entry : networking)
+        {
+            auto signature = MakeSignature(entry.returnValue, entry.arguments, entry.argumentCount);
+            auto registered = AbiBridge::RegisterHostFunction(registry, entry.name, signature, entry.function);
+            if (registered != AbiBridge::Result::Ok && registered != AbiBridge::Result::AlreadyRegistered)
+            {
+                return Result::RegistrationFailed;
+            }
+        }
+    }
+
+    AbiBridge::GuestCallHandler resolveAddress = &DeniedCallHandler;
+    if (NetworkEnabled())
+    {
+        resolveAddress = &ResolveAddressHandler;
+    }
+
     struct HandlerEntry
     {
         const char* name;
@@ -4148,6 +4431,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"pthread_attr_getschedpolicy", &ZeroedIntegerOutHandler, nullptr},
         {"pthread_attr_getdetachstate", &ZeroedIntegerOutHandler, nullptr},
         {"pthread_attr_setguardsize", &SucceedingStubHandler, nullptr},
+        {"pthread_attr_getguardsize", &ZeroedSizeOutHandler, nullptr},
         {"pthread_attr_setscope", &SucceedingStubHandler, nullptr},
         {"pthread_setschedparam", &SucceedingStubHandler, nullptr},
         {"pthread_getschedparam", &ThreadSchedulingHandler, nullptr},
@@ -4214,8 +4498,8 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"setsockopt", &DeniedCallHandler, nullptr},
         {"getsockname", &DeniedCallHandler, nullptr},
         {"getpeername", &DeniedCallHandler, nullptr},
-        {"getaddrinfo", &DeniedCallHandler, nullptr},
-        {"freeaddrinfo", &SucceedingStubHandler, nullptr},
+        {"getaddrinfo", resolveAddress, nullptr},
+        {"freeaddrinfo", &FreeAddressHandler, nullptr},
         {"gethostbyname", &DeniedPointerHandler, nullptr},
         {"gethostbyaddr", &DeniedPointerHandler, nullptr},
         {"ptrace", &DeniedCallHandler, nullptr},

@@ -412,7 +412,7 @@ HostedWindow::Result HostedWindow::AcquireBuffer(Session& session, Buffer*& buff
     return Result::NoFreeBuffer;
 }
 
-HostedWindow::Result HostedWindow::Present(Session& session, uint32_t index, uint64_t frameTimeNanos)
+HostedWindow::Result HostedWindow::Present(Session& session, uint32_t index, uint64_t frameTimeNanos, ControlChannel::FrameLayer layer)
 {
     if (!session.open) return Result::NotOpen;
 
@@ -436,6 +436,7 @@ HostedWindow::Result HostedWindow::Present(Session& session, uint32_t index, uin
     ready.payload.frameReady.index = index;
     ready.payload.frameReady.sequence = sequence;
     ready.payload.frameReady.frameTimeNanos = frameTimeNanos;
+    ready.payload.frameReady.layer = layer;
 
     return ControlChannel::Send(session.channel, ready) == ControlChannel::Result::Ok ? Result::Ok : Result::PeerClosed;
 }
@@ -637,6 +638,69 @@ HostedWindow::Result HostedWindow::SetTitle(Session& session, const char* title)
     ControlChannel::CopyText(message.payload.title.title, ControlChannel::MAX_NAME_BYTES, title);
 
     return ControlChannel::Send(session.channel, message) == ControlChannel::Result::Ok ? Result::Ok : Result::PeerClosed;
+}
+
+bool HostedWindow::SetClipboardText(Session& session, const std::string& text)
+{
+    int pipeDescriptors[2] = {-1, -1};
+    if (!session.open || pipe2(pipeDescriptors, O_CLOEXEC) != 0)
+    {
+        return false;
+    }
+
+    ControlChannel::Message message{};
+    ControlChannel::Prepare(message, ControlChannel::MessageKind::SetClipboard);
+    message.payload.clipboard.hasText = true;
+
+    bool sent = ControlChannel::SendWithDescriptors(session.channel, message, &pipeDescriptors[0], 1) == ControlChannel::Result::Ok;
+    close(pipeDescriptors[0]);
+
+    bool written = sent && ControlChannel::WriteAll(pipeDescriptors[1], text.data(), text.size(), ControlChannel::CLIPBOARD_TIMEOUT_MILLIS);
+    close(pipeDescriptors[1]);
+
+    return written;
+}
+
+bool HostedWindow::ClearClipboard(Session& session)
+{
+    if (!session.open)
+    {
+        return false;
+    }
+
+    ControlChannel::Message message{};
+    ControlChannel::Prepare(message, ControlChannel::MessageKind::SetClipboard);
+    message.payload.clipboard.hasText = false;
+
+    return ControlChannel::Send(session.channel, message) == ControlChannel::Result::Ok;
+}
+
+bool HostedWindow::ClipboardText(Session& session, std::string& text)
+{
+    int pipeDescriptors[2] = {-1, -1};
+    if (!session.open || pipe2(pipeDescriptors, O_CLOEXEC) != 0)
+    {
+        return false;
+    }
+
+    ControlChannel::Message message{};
+    ControlChannel::Prepare(message, ControlChannel::MessageKind::ReadClipboard);
+
+    bool sent = ControlChannel::SendWithDescriptors(session.channel, message, &pipeDescriptors[1], 1) == ControlChannel::Result::Ok;
+    close(pipeDescriptors[1]);
+
+    std::string reply;
+    bool received = sent && ControlChannel::ReadAll(pipeDescriptors[0], reply, ControlChannel::MAX_CLIPBOARD_BYTES + 1,
+                                                    ControlChannel::CLIPBOARD_TIMEOUT_MILLIS);
+    close(pipeDescriptors[0]);
+
+    if (!received || reply.empty() || reply[0] != '1')
+    {
+        return false;
+    }
+
+    text = reply.substr(1);
+    return true;
 }
 
 void HostedWindow::ReportGuestPresents(Session& session)

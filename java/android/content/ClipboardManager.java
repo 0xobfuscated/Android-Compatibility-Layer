@@ -13,38 +13,117 @@ public class ClipboardManager extends android.text.ClipboardManager
         void onPrimaryClipChanged();
     }
 
+    private boolean mShared;
+
     public void setPrimaryClip(ClipData clip)
     {
-        mPrimary = clip;
+        if (clip == null)
+        {
+            throw new NullPointerException("clip");
+        }
+
+        publish(clip);
+    }
+
+    private void publish(ClipData clip)
+    {
+        synchronized (this)
+        {
+            mPrimary = clip;
+
+            CharSequence text = null;
+            if (clip != null)
+            {
+                text = textOf(clip);
+            }
+
+            runtime.WindowBridge window = runtime.WindowBridge.get();
+            mShared = window != null && window.setClipboardText(text);
+        }
 
         for (OnPrimaryClipChangedListener listener : new ArrayList<>(mListeners)) listener.onPrimaryClipChanged();
     }
 
+    private static CharSequence textOf(ClipData clip)
+    {
+        if (clip.getItemCount() == 0)
+        {
+            return "";
+        }
+
+        ClipData.Item item = clip.getItemAt(0);
+        if (item.getText() != null)
+        {
+            return item.getText();
+        }
+        if (item.getIntent() != null)
+        {
+            return item.getIntent().toUri(Intent.URI_INTENT_SCHEME);
+        }
+        if (item.getUri() != null)
+        {
+            return item.getUri().toString();
+        }
+        return "";
+    }
+
     public ClipData getPrimaryClip()
     {
-        return mPrimary;
+        String host = null;
+        runtime.WindowBridge window = runtime.WindowBridge.get();
+        if (window != null)
+        {
+            host = window.clipboardText();
+        }
+
+        synchronized (this)
+        {
+            if (host == null)
+            {
+                if (mShared)
+                {
+                    return null;
+                }
+                return mPrimary;
+            }
+            if (mPrimary != null && host.contentEquals(textOf(mPrimary)))
+            {
+                return mPrimary;
+            }
+
+            return ClipData.newPlainText("", host);
+        }
     }
 
     public boolean hasPrimaryClip()
     {
-        return mPrimary != null;
+        return getPrimaryClip() != null;
     }
 
     public ClipDescription getPrimaryClipDescription()
     {
-        return mPrimary == null ? null : mPrimary.getDescription();
+        ClipData clip = getPrimaryClip();
+        if (clip == null)
+        {
+            return null;
+        }
+        return clip.getDescription();
     }
 
     public void clearPrimaryClip()
     {
-        setPrimaryClip(null);
+        publish(null);
     }
 
     public CharSequence getText()
     {
-        if (mPrimary == null || mPrimary.getItemCount() == 0) return null;
+        ClipData clip = getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0)
+        {
+            return null;
+        }
 
-        return mPrimary.getItemAt(0).getText();
+        return clip.getItemAt(0).getText();
     }
 
     public void setText(CharSequence text)

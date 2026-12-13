@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 struct wl_buffer;
 struct wl_compositor;
+struct wl_data_device_manager;
 struct wl_display;
 struct wl_registry;
 struct wl_output;
@@ -13,6 +15,8 @@ struct wl_shm;
 struct wl_shm_pool;
 struct wl_surface;
 struct wl_cursor_theme;
+struct wl_subsurface;
+struct wl_subcompositor;
 struct wl_seat;
 struct wl_pointer;
 struct wl_keyboard;
@@ -92,6 +96,7 @@ namespace WaylandClient
     struct Surface
     {
         wl_surface* surface = nullptr;
+        wl_subsurface* subsurface = nullptr;
         xdg_surface* shellSurface = nullptr;
         xdg_toplevel* toplevel = nullptr;
         zxdg_toplevel_decoration_v1* decoration = nullptr;
@@ -117,6 +122,7 @@ namespace WaylandClient
         bool closeRequested = false;
         bool frameRequested = false;
         bool fullscreen = false;
+        bool interactiveResize = false;
         bool resized = false;
     };
 
@@ -152,6 +158,7 @@ namespace WaylandClient
         wl_display* display = nullptr;
         wl_registry* registry = nullptr;
         wl_compositor* compositor = nullptr;
+        wl_subcompositor* subcompositor = nullptr;
         wl_shm* sharedMemory = nullptr;
         xdg_wm_base* shell = nullptr;
         wp_presentation* presentation = nullptr;
@@ -169,6 +176,9 @@ namespace WaylandClient
         wl_surface* cursorSurface = nullptr;
         uint32_t foreignTouches = 0;
         wl_seat* seat = nullptr;
+        wl_data_device_manager* dataDeviceManager = nullptr;
+        void* clipboard = nullptr;
+        uint32_t inputSerial = 0;
         wl_pointer* pointer = nullptr;
         wl_keyboard* keyboard = nullptr;
         wl_touch* touch = nullptr;
@@ -212,8 +222,12 @@ namespace WaylandClient
     Result Connect(Connection& connection);
     void Disconnect(Connection& connection);
 
-    Result CreateSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface);
-    Result CreateHostedSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface);
+    Result CreateSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface,
+                         const char* packageName = nullptr);
+    Result CreateHostedSurface(Connection& connection, uint32_t width, uint32_t height, const char* title, Surface& surface,
+                               const char* packageName = nullptr);
+    Result CreateOverlay(Connection& connection, Surface& parent, Surface& overlay);
+    Result HideSurface(Connection& connection, Surface& surface);
     void DestroySurface(Surface& surface);
     Result SetTitle(Surface& surface, const char* title);
 
@@ -243,11 +257,16 @@ namespace WaylandClient
     inline constexpr const char* TITLE_SETTING = "window-title";
     inline constexpr const char* FRAMES_SETTING = "window-frames";
 
+    bool SetClipboardText(Connection& connection, const std::string& text);
+    bool ClipboardText(Connection& connection, std::string& text);
+    bool ClearClipboard(Connection& connection);
+
     bool NextInputEvent(Connection& connection, InputEvent& event);
     void QueueInputEvent(Connection& connection, const InputEvent& event);
 
     Result Dispatch(Connection& connection);
     Result DispatchPending(Connection& connection);
+    Result DispatchQueued(Connection& connection);
     Result Flush(Connection& connection);
     void ReportConnectionError(Connection& connection);
     Result Roundtrip(Connection& connection);
