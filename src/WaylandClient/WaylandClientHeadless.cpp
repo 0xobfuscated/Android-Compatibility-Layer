@@ -27,6 +27,11 @@ WaylandClient::Result WaylandClient::SetTitle(Surface&, const char*)
     return Result::NotConnected;
 }
 
+WaylandClient::Result WaylandClient::SetIcon(Connection&, Surface&, const std::string&, uint32_t)
+{
+    return Result::NotConnected;
+}
+
 WaylandClient::Result WaylandClient::CreateOverlay(Connection&, Surface&, Surface&)
 {
     return Result::NotConnected;

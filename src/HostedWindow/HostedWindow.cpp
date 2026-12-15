@@ -640,7 +640,7 @@ HostedWindow::Result HostedWindow::SetTitle(Session& session, const char* title)
     return ControlChannel::Send(session.channel, message) == ControlChannel::Result::Ok ? Result::Ok : Result::PeerClosed;
 }
 
-bool HostedWindow::SetClipboardText(Session& session, const std::string& text)
+static bool SendWithData(HostedWindow::Session& session, const ControlChannel::Message& message, const std::string& data)
 {
     int pipeDescriptors[2] = {-1, -1};
     if (!session.open || pipe2(pipeDescriptors, O_CLOEXEC) != 0)
@@ -648,17 +648,30 @@ bool HostedWindow::SetClipboardText(Session& session, const std::string& text)
         return false;
     }
 
+    bool sent = ControlChannel::SendWithDescriptors(session.channel, message, &pipeDescriptors[0], 1) == ControlChannel::Result::Ok;
+    close(pipeDescriptors[0]);
+
+    bool written = sent && ControlChannel::WriteAll(pipeDescriptors[1], data.data(), data.size(), ControlChannel::CLIPBOARD_TIMEOUT_MILLIS);
+    close(pipeDescriptors[1]);
+
+    return written;
+}
+
+bool HostedWindow::SetIcon(Session& session, const std::string& pixels)
+{
+    ControlChannel::Message message{};
+    ControlChannel::Prepare(message, ControlChannel::MessageKind::SetIcon);
+
+    return SendWithData(session, message, pixels);
+}
+
+bool HostedWindow::SetClipboardText(Session& session, const std::string& text)
+{
     ControlChannel::Message message{};
     ControlChannel::Prepare(message, ControlChannel::MessageKind::SetClipboard);
     message.payload.clipboard.hasText = true;
 
-    bool sent = ControlChannel::SendWithDescriptors(session.channel, message, &pipeDescriptors[0], 1) == ControlChannel::Result::Ok;
-    close(pipeDescriptors[0]);
-
-    bool written = sent && ControlChannel::WriteAll(pipeDescriptors[1], text.data(), text.size(), ControlChannel::CLIPBOARD_TIMEOUT_MILLIS);
-    close(pipeDescriptors[1]);
-
-    return written;
+    return SendWithData(session, message, text);
 }
 
 bool HostedWindow::ClearClipboard(Session& session)

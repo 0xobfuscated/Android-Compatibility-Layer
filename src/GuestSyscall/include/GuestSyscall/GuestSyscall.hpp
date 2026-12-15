@@ -50,6 +50,9 @@ namespace GuestSyscall
 
     Result Dispatch(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory, Statistics& statistics);
 
+    using MemoryProtector = int (*)(void* context, uint64_t address, uint64_t length, int32_t protection);
+    void SetMemoryProtector(MemoryProtector protector, void* context);
+
     const char* SyscallName(uint32_t number);
     const char* ResultName(Result result);
 }

@@ -219,9 +219,18 @@ public class Resources
         }
 
         String value;
-        if (packed[0] == TypedValue.TYPE_STRING && packed[2] != 0) value = getStringOrNull(packed[2]);
-        else if (packed[0] == TypedValue.TYPE_STRING) value = nativeGetPooledString(mAssetsHandle, 0, packed[1]);
-        else value = TypedValue.coerceToString(packed[0], packed[1]);
+        if (packed[0] == TypedValue.TYPE_STRING && packed[2] != 0)
+        {
+            value = getStringOrNull(packed[2]);
+        }
+        else if (packed[0] == TypedValue.TYPE_STRING)
+        {
+            value = nativeGetPooledString(mAssetsHandle, packed[3], packed[1]);
+        }
+        else
+        {
+            value = TypedValue.coerceToString(packed[0], packed[1]);
+        }
 
         if (value == null)
         {
@@ -261,9 +270,13 @@ public class Resources
             data[base + TypedArray.STYLE_DATA] = packed[1];
             data[base + TypedArray.STYLE_RESOURCE_ID] = packed[2];
 
-            if (packed[0] == TypedValue.TYPE_STRING)
+            if (packed[0] == TypedValue.TYPE_STRING && packed[2] != 0)
             {
-                strings[index] = packed[2] != 0 ? getStringOrNull(packed[2]) : nativeGetPooledString(mAssetsHandle, 0, packed[1]);
+                strings[index] = getStringOrNull(packed[2]);
+            }
+            else if (packed[0] == TypedValue.TYPE_STRING)
+            {
+                strings[index] = nativeGetPooledString(mAssetsHandle, packed[3], packed[1]);
             }
 
             if (packed[0] != TypedValue.TYPE_NULL) indices[++indices[0]] = index;
@@ -782,9 +795,18 @@ public class Resources
             int[] packed = nativeGetArrayEntry(mAssetsHandle, resourceId, index);
             if (packed == null) continue;
 
-            if (packed[0] == TypedValue.TYPE_STRING && packed[2] != 0) values[index] = getStringOrNull(packed[2]);
-            else if (packed[0] == TypedValue.TYPE_STRING) values[index] = nativeGetPooledString(mAssetsHandle, 0, packed[1]);
-            else values[index] = Integer.toString(packed[1]);
+            if (packed[0] == TypedValue.TYPE_STRING && packed[2] != 0)
+            {
+                values[index] = getStringOrNull(packed[2]);
+            }
+            else if (packed[0] == TypedValue.TYPE_STRING)
+            {
+                values[index] = nativeGetPooledString(mAssetsHandle, packed[3], packed[1]);
+            }
+            else
+            {
+                values[index] = Integer.toString(packed[1]);
+            }
         }
 
         return values;

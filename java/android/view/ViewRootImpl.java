@@ -83,6 +83,7 @@ public final class ViewRootImpl implements Choreographer.FrameCallback, ViewPare
         }
 
         sActive = this;
+        WindowManagerImpl.attachWaitingWindows(this);
     }
 
     public static ViewRootImpl active()

@@ -17,6 +17,11 @@
 #include "FrameworkJni/WindowBridge.hpp"
 #include "Settings/Settings.hpp"
 
+struct BitmapHandle;
+
+BitmapHandle* FrameworkJniBitmapFrom(jlong handle);
+const Rasterizer::Surface* FrameworkJniBitmapSurface(BitmapHandle* bitmap);
+
 static const Apk::Package* gPackage = nullptr;
 static const std::vector<PackageRegistry::Entry>* gInstalledPackages = nullptr;
 
@@ -433,6 +438,15 @@ static jint BootstrapTargetSdkVersion(JNIEnv*, jclass)
     return gPackage ? static_cast<jint>(gPackage->manifest.targetSdkVersion) : 0;
 }
 
+static jint BootstrapIcon(JNIEnv*, jclass)
+{
+    if (!gPackage)
+    {
+        return 0;
+    }
+    return static_cast<jint>(gPackage->manifest.iconResource);
+}
+
 static jboolean BootstrapDebuggable(JNIEnv*, jclass)
 {
     return gPackage && gPackage->manifest.debuggable ? JNI_TRUE : JNI_FALSE;
@@ -644,6 +658,7 @@ static const JNINativeMethod BOOTSTRAP_METHODS[] = {
     {"nativeActivityTheme", "(Ljava/lang/String;)I", reinterpret_cast<void*>(&BootstrapActivityTheme)},
     {"nativeMinSdkVersion", "()I", reinterpret_cast<void*>(&BootstrapMinSdkVersion)},
     {"nativeTargetSdkVersion", "()I", reinterpret_cast<void*>(&BootstrapTargetSdkVersion)},
+    {"nativeIcon", "()I", reinterpret_cast<void*>(&BootstrapIcon)},
     {"nativeDebuggable", "()Z", reinterpret_cast<void*>(&BootstrapDebuggable)},
     {"nativeExtractNativeLibs", "()Z", reinterpret_cast<void*>(&BootstrapExtractNativeLibs)},
     {"nativeAssetsHandle", "()J", reinterpret_cast<void*>(&BootstrapAssetsHandle)},
@@ -1010,6 +1025,24 @@ static void WindowSetFullscreen(JNIEnv*, jclass, jlong handle, jboolean fullscre
     WindowBridge::SetFullscreen(*session, fullscreen == JNI_TRUE);
 }
 
+static void WindowSetIcon(JNIEnv*, jclass, jlong handle, jlong bitmap)
+{
+    WindowBridge::Session* session = SessionFrom(handle);
+    const Rasterizer::Surface* image = FrameworkJniBitmapSurface(FrameworkJniBitmapFrom(bitmap));
+    if (!session || !image || image->width != ControlChannel::ICON_SIZE || image->height != ControlChannel::ICON_SIZE)
+    {
+        return;
+    }
+
+    std::string pixels;
+    for (uint32_t row = 0; row < image->height; ++row)
+    {
+        pixels.append(reinterpret_cast<const char*>(image->pixels) + (size_t)row * image->stride, (size_t)image->width * 4);
+    }
+
+    WindowBridge::SetIcon(*session, pixels);
+}
+
 static jboolean WindowDisplayMode(JNIEnv* env, jclass, jlong handle, jintArray modeOut)
 {
     WindowBridge::Session* session = SessionFrom(handle);
@@ -1083,6 +1116,7 @@ static const JNINativeMethod WINDOW_METHODS[] = {
     {"nativeDisplayMode", "(J[I)Z", reinterpret_cast<void*>(&WindowDisplayMode)},
     {"nativeConsumeResize", "(J[I)Z", reinterpret_cast<void*>(&WindowConsumeResize)},
     {"nativeSetFullscreen", "(JZ)V", reinterpret_cast<void*>(&WindowSetFullscreen)},
+    {"nativeSetIcon", "(JJ)V", reinterpret_cast<void*>(&WindowSetIcon)},
     {"nativeSetGuestPresents", "(JZ)V", reinterpret_cast<void*>(&WindowSetGuestPresents)},
     {"nativeClose", "(J)V", reinterpret_cast<void*>(&WindowClose)},
     {"nativeBeginFrame", "(J)J", reinterpret_cast<void*>(&WindowBeginFrame)},

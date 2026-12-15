@@ -37,7 +37,6 @@ static void* gGlesDriver = nullptr;
 static void* gWaylandEgl = nullptr;
 
 static AbiBridge::Registry* gRegistry = nullptr;
-static GuestRuntime::Instance* gRuntime = nullptr;
 static GlesWsi::Statistics gStatistics;
 
 static wl_display* gDisplay = nullptr;
@@ -1058,7 +1057,6 @@ GlesWsi::Result GlesWsi::RegisterAll(GuestRuntime::Instance& runtime)
         return Result::NoDriver;
     }
 
-    gRuntime = &runtime;
     gRegistry = &GuestRuntime::BridgeRegistry(runtime);
     AbiBridge::Registry& registry = *gRegistry;
 
@@ -1103,7 +1101,6 @@ void GlesWsi::Shutdown()
     gDisplay = nullptr;
     gSurface = nullptr;
     gRegistry = nullptr;
-    gRuntime = nullptr;
 }
 
 void GlesWsi::AttachSurfaceTarget(wl_display* display, wl_surface* surface, uint32_t width, uint32_t height)

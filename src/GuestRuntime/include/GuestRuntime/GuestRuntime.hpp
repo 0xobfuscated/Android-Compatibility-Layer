@@ -18,6 +18,8 @@ namespace GuestRuntime
     inline constexpr uint64_t IMAGE_REGION_LENGTH = IMAGE_SLOT_BYTES * IMAGE_SLOT_COUNT;
     inline constexpr uint64_t DEFAULT_ARENA_LENGTH = IMAGE_REGION_LENGTH + 0x0000000100000000ull;
     inline constexpr uint64_t DEFAULT_STUB_REGION_LENGTH = 0x0000000000100000ull;
+    inline constexpr uint64_t STUB_HEADER_BYTES = 4096;
+    inline constexpr const char* LIBC_PATH = "/apex/com.android.runtime/lib64/bionic/libc.so";
     inline constexpr uint64_t DEFAULT_STACK_BYTES = 8ull * 1024 * 1024;
     inline constexpr uint64_t DEFAULT_STEP_LIMIT = 2000000000ull;
     inline constexpr uint64_t SENTINEL_RETURN_ADDRESS = 0x00000000DEAD0000ull;

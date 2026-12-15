@@ -93,7 +93,7 @@ echo "=== the framework path: the counter is drawn over the view tree"
     --data-root "$work/framework" \
     --max-frames 150 \
     --frame-dump "$work/framework.raw" \
-    --landscape --fps "$apk" > "$work/framework.log" 2>&1
+    --window 2400x1080 --fps "$apk" > "$work/framework.log" 2>&1
 
 if [ ! -s "$work/framework.raw" ]; then
     echo "gate FAILED: the framework run produced no frame" >&2
@@ -117,7 +117,7 @@ echo "=== the same app without --fps: nothing is drawn over it"
     --data-root "$work/plain" \
     --max-frames 150 \
     --frame-dump "$work/plain.raw" \
-    --landscape "$apk" > "$work/plain.log" 2>&1
+    --window 2400x1080 "$apk" > "$work/plain.log" 2>&1
 
 if [ ! -s "$work/plain.raw" ]; then
     echo "gate FAILED: the run without --fps produced no frame" >&2
@@ -140,7 +140,7 @@ echo "=== the guest Vulkan path: the counter is copied into the guest's own swap
     --data-root "$work/guest" \
     --activity android.app.NativeActivity \
     --guest-frame-dump "$work/guest.raw" \
-    --landscape --fps "$apk" > "$work/guest.log" 2>&1
+    --window 2400x1080 --fps "$apk" > "$work/guest.log" 2>&1
 
 if ! grep -qF "the frame counter draws into the guest's own frames" "$work/guest.log"; then
     echo "gate SKIPPED: this driver would not take the counter into the guest's frames" >&2

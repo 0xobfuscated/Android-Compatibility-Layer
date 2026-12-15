@@ -7,6 +7,7 @@ public final class WindowManagerImpl implements WindowManager
 {
     private final Context mContext;
     private final ArrayList<View> mViews = new ArrayList<>();
+    private static final ArrayList<View> sWaitingForRoot = new ArrayList<>();
 
     public WindowManagerImpl(Context context)
     {
@@ -109,8 +110,12 @@ public final class WindowManagerImpl implements WindowManager
 
         if (root == null)
         {
-            android.util.Log.w("WindowManager", "a " + view.getClass().getName() + " window was added before the activity had one, so it is not shown");
+            android.util.Log.i("WindowManager", "a " + view.getClass().getName() + " window was added before the activity had one, so it is shown once it does");
             view.setLayoutParams(windowParams);
+            synchronized (sWaitingForRoot)
+            {
+                sWaitingForRoot.add(view);
+            }
             return;
         }
 
@@ -141,6 +146,10 @@ public final class WindowManagerImpl implements WindowManager
     public void removeView(View view)
     {
         mViews.remove(view);
+        synchronized (sWaitingForRoot)
+        {
+            sWaitingForRoot.remove(view);
+        }
 
         ViewRootImpl root = ViewRootImpl.active();
         if (root != null) root.removePanel(view);
@@ -150,5 +159,20 @@ public final class WindowManagerImpl implements WindowManager
     public void removeViewImmediate(View view)
     {
         removeView(view);
+    }
+
+    static void attachWaitingWindows(ViewRootImpl root)
+    {
+        ArrayList<View> waiting;
+        synchronized (sWaitingForRoot)
+        {
+            waiting = new ArrayList<>(sWaitingForRoot);
+            sWaitingForRoot.clear();
+        }
+
+        for (View view : waiting)
+        {
+            root.addPanel(view, (WindowManager.LayoutParams)view.getLayoutParams());
+        }
     }
 }

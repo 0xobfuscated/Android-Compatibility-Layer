@@ -225,6 +225,17 @@ target_link_libraries(AheadOfTimeImpl PUBLIC AheadOfTime GuestRuntimeImpl CodeMa
                       TranslationCacheImpl PRIVATE ${CMAKE_DL_LIBS})
 target_compile_options(AheadOfTimeImpl PRIVATE -Wall -Wextra -Werror)
 
+file(GLOB_RECURSE TRANSLATOR_SOURCES CONFIGURE_DEPENDS AheadOfTime/*pp CodeMap/*pp Arm64Decoder/*pp Ir/*pp LlvmBackend/*pp GuestState/*pp
+     Interpreter/*pp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TRANSLATOR_SOURCES})
+set(TRANSLATOR_HASHES "")
+foreach(source ${TRANSLATOR_SOURCES})
+    file(SHA256 ${source} source_hash)
+    string(APPEND TRANSLATOR_HASHES ${source_hash})
+endforeach()
+string(SHA256 TRANSLATOR_VERSION "${TRANSLATOR_HASHES}")
+target_compile_definitions(AheadOfTimeImpl PRIVATE ACL_TRANSLATOR_VERSION="${TRANSLATOR_VERSION}")
+
 add_library(JniBridgeImpl STATIC JniBridge/JniBridge.cpp)
 target_link_libraries(JniBridgeImpl PUBLIC JniBridge GuestRuntimeImpl AbiBridgeImpl)
 target_compile_options(JniBridgeImpl PRIVATE -Wall -Wextra -Werror)
@@ -351,6 +362,8 @@ if(RUNTIME_ENABLE_GRAPHICS)
         ${RUNTIME_WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml linux-dmabuf-v1)
     runtime_add_wayland_protocol(WaylandClientImpl
         ${RUNTIME_WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml viewporter)
+    runtime_add_wayland_protocol(WaylandClientImpl
+        ${CMAKE_SOURCE_DIR}/third_party/wayland-protocols/xdg-toplevel-icon-v1.xml xdg-toplevel-icon-v1)
 
     add_executable(WindowSmokeTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/window/WindowSmokeTest.cpp)
     target_link_libraries(WindowSmokeTest PRIVATE WaylandClientImpl RasterizerImpl)
@@ -515,7 +528,7 @@ add_test(NAME contract-headers-compile
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/CheckContractObjects.cmake)
 
 add_test(NAME apk-zip-unit
-         COMMAND ApkZipUnitTest)
+         COMMAND ApkZipUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/app-debug.apk)
 
 add_test(NAME interpreter-vectors
          COMMAND InterpreterVectorsTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/vectors/golden-arm64-t0.txt)

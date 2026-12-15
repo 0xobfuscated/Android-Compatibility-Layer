@@ -26,6 +26,7 @@
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
 
 #if defined(RUNTIME_HAVE_LIBDECOR)
 #include <libdecor.h>
@@ -1116,6 +1117,13 @@ static void HandleRegistryGlobal(void* data, wl_registry* registry, uint32_t nam
     {
         connection->decorations =
             static_cast<zxdg_decoration_manager_v1*>(wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1));
+        return;
+    }
+
+    if (strcmp(interface, xdg_toplevel_icon_manager_v1_interface.name) == 0)
+    {
+        connection->icons = static_cast<xdg_toplevel_icon_manager_v1*>(
+            wl_registry_bind(registry, name, &xdg_toplevel_icon_manager_v1_interface, 1));
     }
 }
 
@@ -1630,6 +1638,10 @@ void WaylandClient::Disconnect(Connection& connection)
 #endif
     if (connection.cursorSurface) wl_surface_destroy(connection.cursorSurface);
     if (connection.cursorTheme) wl_cursor_theme_destroy(connection.cursorTheme);
+    if (connection.icons)
+    {
+        xdg_toplevel_icon_manager_v1_destroy(connection.icons);
+    }
     if (connection.presentation) wp_presentation_destroy(connection.presentation);
     if (connection.viewporter) wp_viewporter_destroy(connection.viewporter);
     ReleaseDmabuf(connection);
@@ -2056,6 +2068,44 @@ void WaylandClient::DestroyExternalBuffer(wl_buffer* buffer)
 
     delete static_cast<ExternalBuffer*>(wl_buffer_get_user_data(buffer));
     wl_buffer_destroy(buffer);
+}
+
+WaylandClient::Result WaylandClient::SetIcon(Connection& connection, Surface& surface, const std::string& pixels, uint32_t size)
+{
+    if (!connection.icons || !surface.toplevel)
+    {
+        return Result::NoShell;
+    }
+    if (size == 0 || pixels.size() != (size_t)size * size * BYTES_PER_PIXEL)
+    {
+        return Result::InvalidGeometry;
+    }
+
+    int fileDescriptor = CreateAnonymousFile(pixels.size());
+    if (fileDescriptor < 0)
+    {
+        return Result::MappingFailed;
+    }
+
+    wl_buffer* buffer = nullptr;
+    if (pwrite(fileDescriptor, pixels.data(), pixels.size(), 0) == (ssize_t)pixels.size())
+    {
+        buffer = ImportSharedBuffer(connection, fileDescriptor, size, size, size * BYTES_PER_PIXEL, FOURCC_ARGB8888, nullptr, nullptr);
+    }
+    close(fileDescriptor);
+
+    if (!buffer)
+    {
+        return Result::MappingFailed;
+    }
+
+    xdg_toplevel_icon_v1* icon = xdg_toplevel_icon_manager_v1_create_icon(connection.icons);
+    xdg_toplevel_icon_v1_add_buffer(icon, buffer, 1);
+    xdg_toplevel_icon_manager_v1_set_icon(connection.icons, surface.toplevel, icon);
+    xdg_toplevel_icon_v1_destroy(icon);
+    DestroyExternalBuffer(buffer);
+
+    return Flush(connection);
 }
 
 WaylandClient::Result WaylandClient::PresentExternal(Connection& connection, Surface& surface, wl_buffer* buffer, uint32_t width, uint32_t height,

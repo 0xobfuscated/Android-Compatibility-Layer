@@ -31,6 +31,10 @@ public class AlertDialog extends Dialog implements DialogInterface
     public static final int THEME_DEVICE_DEFAULT_DARK = 4;
     public static final int THEME_DEVICE_DEFAULT_LIGHT = 5;
 
+    private static final int ID_MESSAGE = 0x0102000b;
+    private static final int ID_BUTTON1 = 0x01020019;
+    private static final int ID_BUTTON2 = 0x0102001a;
+    private static final int ID_BUTTON3 = 0x0102001b;
     private static final int PADDING_DP = 24;
     private static final int BUTTON_GAP_DP = 8;
     private static final float TITLE_SIZE_SP = 20f;
@@ -244,6 +248,7 @@ public class AlertDialog extends Dialog implements DialogInterface
         {
             ScrollView scroller = new ScrollView(context);
             mMessageView = new TextView(context);
+            mMessageView.setId(ID_MESSAGE);
             mMessageView.setText(mMessage);
             mMessageView.setTextSize(TypedValue.COMPLEX_UNIT_SP, MESSAGE_SIZE_SP);
             mMessageView.setTextColor(MESSAGE_COLOR);
@@ -307,6 +312,19 @@ public class AlertDialog extends Dialog implements DialogInterface
                     dismiss();
                 }
             });
+
+            if (which == BUTTON_POSITIVE)
+            {
+                button.setId(ID_BUTTON1);
+            }
+            else if (which == BUTTON_NEGATIVE)
+            {
+                button.setId(ID_BUTTON2);
+            }
+            else
+            {
+                button.setId(ID_BUTTON3);
+            }
 
             mButtons[index] = button;
             LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);

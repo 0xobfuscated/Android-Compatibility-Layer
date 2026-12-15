@@ -45,6 +45,9 @@ static const LoweringCase LOWERING_CASES[] = {
     {"w_adds_sets_flags_then_adc", {0x2B010000u, 0x1A0103E2u, 0xAA0203E0u}, 3, {0xFFFFFFFFull, 1, 0, 0}},
     {"x_subs_then_conditional_select", {0xEB010000u, 0x9A819002u, 0xAA0203E0u}, 3, {5, 9, 0, 0}},
     {"w_ands_clears_carry", {0x6A010000u, 0x1A9F37E2u, 0xAA0203E0u}, 3, {0xF0F0F0F0ull, 0x0F0F0F0Full, 0, 0}},
+    {"scalar_cmgt_signed_lane",
+     {0x9E670000u, 0x9E670021u, 0x5EE13402u, 0x9E660040u},
+     4, {1, ~0ull, 0, 0}},
 };
 
 static constexpr int LOWERING_CASE_COUNT = (int)(sizeof(LOWERING_CASES) / sizeof(LOWERING_CASES[0]));

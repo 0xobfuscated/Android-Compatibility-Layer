@@ -407,6 +407,10 @@ Apk::Result Apk::ParseManifest(void* apkHandle, Manifest& manifest)
                 if (id == ATTRIBUTE_THEME) activity.themeResource = AttributeReference(xml, index);
                 if (id == ATTRIBUTE_LAUNCH_MODE) activity.launchMode = AndroidfwXmlAttributeInt(xml, index, 0);
                 if (id == ATTRIBUTE_CONFIG_CHANGES) activity.configChanges = AndroidfwXmlAttributeInt(xml, index, 0);
+                if (id == ATTRIBUTE_SCREEN_ORIENTATION)
+                {
+                    activity.screenOrientation = AndroidfwXmlAttributeInt(xml, index, -1);
+                }
                 if (id == ATTRIBUTE_TASK_AFFINITY) activity.taskAffinity = AttributeString(xml, index);
             }
             manifest.activities.push_back(activity);
@@ -1040,6 +1044,34 @@ Apk::Result Apk::LauncherActivity(const Package& package, std::string& className
     }
 
     return Result::EntryNotFound;
+}
+
+bool Apk::PrefersLandscape(const Package& package)
+{
+    std::string className;
+    if (LauncherActivity(package, className) != Result::Ok)
+    {
+        return false;
+    }
+
+    for (const ActivityInfo& activity : package.manifest.activities)
+    {
+        if (activity.className != className)
+        {
+            continue;
+        }
+
+        switch (activity.screenOrientation)
+        {
+            case ORIENTATION_LANDSCAPE:
+            case ORIENTATION_SENSOR_LANDSCAPE:
+            case ORIENTATION_REVERSE_LANDSCAPE:
+            case ORIENTATION_USER_LANDSCAPE: return true;
+            default: return false;
+        }
+    }
+
+    return false;
 }
 
 const char* Apk::ResultName(Result result)

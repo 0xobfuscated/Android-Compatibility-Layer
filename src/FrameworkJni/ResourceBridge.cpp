@@ -209,10 +209,22 @@ static jintArray ResourcesGetArrayEntry(JNIEnv* env, jclass, jlong handle, jint 
     int32_t type = 0;
     uint32_t data = 0;
     uint32_t resolved = 0;
+    int cookie = 0;
 
-    if (!AndroidfwApkGetArrayEntry(apk, static_cast<uint32_t>(resourceId), index, &type, &data, &resolved)) return nullptr;
+    if (!AndroidfwApkGetArrayEntry(apk, static_cast<uint32_t>(resourceId), index, &type, &data, &resolved, &cookie))
+    {
+        return nullptr;
+    }
 
-    return PackTriple(env, type, data, resolved);
+    jintArray packed = env->NewIntArray(4);
+    if (!packed)
+    {
+        return nullptr;
+    }
+
+    jint values[4] = {static_cast<jint>(type), static_cast<jint>(data), static_cast<jint>(resolved), static_cast<jint>(cookie)};
+    env->SetIntArrayRegion(packed, 0, 4, values);
+    return packed;
 }
 
 static jlong ResourcesOpenXmlResource(JNIEnv*, jclass, jlong handle, jint resourceId)

@@ -3,7 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <malloc.h>
 #include <netinet/in.h>
+#include <netpacket/packet.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -400,6 +403,24 @@ static void CheckNetworking(bool enabled)
                strcmp(interfaceName, "lo") == 0,
            "network interface index converts back to its name");
 
+    ifaddrs* interfaces = nullptr;
+    Expect(CallGuest(instance, "getifaddrs", {(uint64_t)&interfaces}) == 0 && interfaces, "getifaddrs lists the interfaces");
+    bool hidden = true;
+    for (ifaddrs* item = interfaces; item; item = item->ifa_next)
+    {
+        if (!item->ifa_addr || item->ifa_addr->sa_family != AF_PACKET)
+        {
+            continue;
+        }
+
+        for (unsigned char byte : ((sockaddr_ll*)item->ifa_addr)->sll_addr)
+        {
+            hidden = hidden && byte == 0;
+        }
+    }
+    Expect(hidden, "getifaddrs does not reveal hardware addresses");
+    CallGuest(instance, "freeifaddrs", {(uint64_t)interfaces});
+
     if (enabled)
     {
         CheckLoopbackConnection(instance, guest);
@@ -411,6 +432,26 @@ static void CheckNetworking(bool enabled)
 
     GuestRuntime::Destroy(instance);
     Settings::Unset("network");
+}
+
+static void CheckAllocationSteps()
+{
+    constexpr uint64_t wanted = 40;
+    constexpr uint64_t step = 48;
+
+    void* plain = HostBridge::AllocateBytes(wanted);
+    void* zeroed = HostBridge::AllocateZeroed(5, 8);
+    void* resized = HostBridge::ResizeAllocation(nullptr, wanted);
+    void* aligned = HostBridge::AllocateAligned(16, wanted);
+
+    for (void* block : {plain, zeroed, resized, aligned})
+    {
+        Expect(block && malloc_usable_size(block) >= step, "a block has room to the end of Android's 16-byte step");
+        HostBridge::ReleaseAllocation(block);
+    }
+
+    Expect(!HostBridge::AllocateBytes(UINT64_MAX - 3), "a size near the limit is refused rather than wrapped to zero");
+    Expect(!HostBridge::AllocateZeroed(UINT64_MAX / 2, 3), "an overflowing calloc is refused");
 }
 
 int main()
@@ -455,6 +496,7 @@ int main()
 
     CheckDeviceIdentity();
     CheckAndroidTree();
+    CheckAllocationSteps();
     CheckOpenFlags();
     CheckEventPoll();
     CheckSystemDescription();

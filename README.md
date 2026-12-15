@@ -128,8 +128,9 @@ ctest --test-dir build --output-on-failure
 
 **Translation**: `--aot` (default), `--jit`, `--cache-root DIR`, `--linker PATH`
 
-**Window**: `--portrait` (default, 1080x2400), `--landscape`, `--window WxH`, `--density N`,
-`--fullscreen`, `--decorated`, `--no-vsync`, `--fps`
+**Window**: `--portrait` (450x900), `--landscape` (1280x720), `--window WxH`, `--density N`,
+`--fullscreen`, `--decorated`, `--no-vsync`, `--fps`. With no size or orientation given, the app's manifest picks
+portrait or landscape.
 
 **Storage**: `--data-root DIR` (default `~/.local/share/acl`), `--abi NAME`, `--keep-data`
 

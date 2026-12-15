@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <link.h>
 #include <set>
 #include <atomic>
 #include <chrono>
@@ -67,8 +68,9 @@ void Launcher::PrintUsage(const char* program)
     fprintf(stderr, "       %s --launch <package> [flags]\n", program);
     fprintf(stderr, "       %s --uninstall <package> [--keep-data]\n", program);
     fprintf(stderr, "       %s --list\n", program);
-    fprintf(stderr, "  --portrait    a %dx%d window, which is the default\n", PORTRAIT_WINDOW_WIDTH, PORTRAIT_WINDOW_HEIGHT);
-    fprintf(stderr, "  --landscape   the same window turned on its side\n");
+    fprintf(stderr, "  --portrait    a %dx%d window\n", PORTRAIT_WINDOW_WIDTH, PORTRAIT_WINDOW_HEIGHT);
+    fprintf(stderr, "  --landscape   a %dx%d window; with neither, the app's manifest decides\n", LANDSCAPE_WINDOW_WIDTH,
+            LANDSCAPE_WINDOW_HEIGHT);
     fprintf(stderr, "  --no-vsync    present as fast as the guest can draw, to measure the frame rate\n");
     fprintf(stderr, "  --fps         draw the frame rate onto the app's own frames\n");
     fprintf(stderr, "  --verbose     print everything the runtime does; the default when output is not a terminal\n");
@@ -548,12 +550,14 @@ Launcher::Result Launcher::ParseArguments(int argc, char** argv, Options& option
         if (strcmp(argument, "--landscape") == 0 || strcmp(argument, "--horizontal") == 0)
         {
             options.landscape = true;
+            options.orientationRequested = true;
             continue;
         }
 
         if (strcmp(argument, "--portrait") == 0 || strcmp(argument, "--vertical") == 0)
         {
             options.landscape = false;
+            options.orientationRequested = true;
             continue;
         }
 
@@ -901,12 +905,6 @@ Launcher::Result Launcher::ParseArguments(int argc, char** argv, Options& option
         }
     }
 
-    if (options.windowWidth <= 0 || options.windowHeight <= 0)
-    {
-        options.windowWidth = options.landscape ? PORTRAIT_WINDOW_HEIGHT : PORTRAIT_WINDOW_WIDTH;
-        options.windowHeight = options.landscape ? PORTRAIT_WINDOW_WIDTH : PORTRAIT_WINDOW_HEIGHT;
-    }
-
     if (options.hostRoot.empty()) options.hostRoot = DefaultHostRoot();
     if (options.hostRoot.empty()) return Result::HostRootMissing;
 
@@ -974,6 +972,53 @@ static void AddPathIfPresent(std::vector<std::string>& paths, const std::string&
     if (stat(path.c_str(), &details) != 0) return;
 
     paths.push_back(path);
+}
+
+static void AddLoadedLibraryPaths(std::vector<std::string>& paths)
+{
+    std::set<std::string> directories;
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* found) -> int {
+            const char* name = info->dlpi_name;
+            if (!name)
+            {
+                return 0;
+            }
+
+            const char* slash = strrchr(name, '/');
+            if (slash && slash != name)
+            {
+                ((std::set<std::string>*)found)->emplace(name, slash - name);
+            }
+
+            return 0;
+        },
+        &directories);
+
+    for (const std::string& loaded : directories)
+    {
+        char resolved[PATH_MAX];
+        if (!realpath(loaded.c_str(), resolved))
+        {
+            continue;
+        }
+
+        const std::string directory = resolved;
+
+        bool covered = false;
+        for (const std::string& path : paths)
+        {
+            if (directory.compare(0, path.size(), path) == 0 && (directory.size() == path.size() || directory[path.size()] == '/'))
+            {
+                covered = true;
+            }
+        }
+
+        if (!covered)
+        {
+            AddPathIfPresent(paths, directory);
+        }
+    }
 }
 
 static void AddResolverPath(std::vector<std::string>& paths)
@@ -1168,6 +1213,8 @@ static void IsolateThisProcess(const Launcher::Options& options)
         if (slash != std::string::npos) AddPathIfPresent(isolation.readablePaths, binary.substr(0, slash));
     }
 
+    AddLoadedLibraryPaths(isolation.readablePaths);
+
     Launcher::EnsureDirectory(options.dataRoot);
     AddPathIfPresent(isolation.writablePaths, options.dataRoot);
 
@@ -1241,7 +1288,6 @@ static bool RunTranslatorProcess(const Launcher::Options& options)
     std::vector<std::string> owned;
     owned.push_back(self);
     owned.push_back("--translate-only");
-    owned.push_back(options.landscape ? "--landscape" : "--portrait");
     owned.push_back("--setting");
     owned.push_back(std::string(Launcher::ISOLATED_SETTING) + "=1");
 
@@ -1376,12 +1422,12 @@ static void ConfineBeforeParsing(const Launcher::Options& options, bool mayExecu
     }
 }
 
-static void ConfineAfterTranslation(bool executionWasAllowed)
+static void ConfineAfterTranslation(const Launcher::Options& options, bool executionWasAllowed)
 {
     if (ConfinementDisabled() || !executionWasAllowed) return;
 
     Sandbox::Policy policy;
-    policy.allowNetwork = false;
+    policy.allowNetwork = options.network;
     policy.allowProcessExecution = false;
 
     Sandbox::Report report;
@@ -2103,27 +2149,58 @@ static bool BecomeWindowHost(const Launcher::Options& options, int& exitStatus)
     return true;
 }
 
+static void ConfigureWindow(const Launcher::Options& options)
+{
+    int width = options.windowWidth;
+    int height = options.windowHeight;
+
+    if (width <= 0 || height <= 0)
+    {
+        bool landscape = options.landscape;
+        if (!options.orientationRequested)
+        {
+            Apk::Package package;
+            if (Apk::Open(options.apkPath, options.frameworkResources, package) == Apk::Result::Ok)
+            {
+                landscape = Apk::PrefersLandscape(package);
+                Apk::Close(package);
+            }
+        }
+
+        width = Launcher::PORTRAIT_WINDOW_WIDTH;
+        height = Launcher::PORTRAIT_WINDOW_HEIGHT;
+        if (landscape)
+        {
+            width = Launcher::LANDSCAPE_WINDOW_WIDTH;
+            height = Launcher::LANDSCAPE_WINDOW_HEIGHT;
+        }
+    }
+
+    Settings::Set(Launcher::WINDOW_WIDTH_SETTING, std::to_string(width));
+    Settings::Set(Launcher::WINDOW_HEIGHT_SETTING, std::to_string(height));
+
+    const int density = Platform::ConfiguredDensity((uint32_t)width, (uint32_t)height);
+    Settings::Set(Platform::DENSITY_SETTING, std::to_string(density));
+
+    if (options.translateOnly)
+    {
+        return;
+    }
+
+    const char* orientation = "portrait";
+    if (width > height)
+    {
+        orientation = "landscape";
+    }
+
+    fprintf(stderr, "[acl] %s, %s %dx%d at %d dpi, which measures %d by %d dp\n", options.apkPath.c_str(), orientation, width, height,
+            density, width * Platform::DENSITY_DEFAULT / density, height * Platform::DENSITY_DEFAULT / density);
+}
+
 Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
 {
     exitStatus = 1;
     gVerboseConsole = options.verbose;
-
-    if (options.windowWidth > 0 && options.windowHeight > 0)
-    {
-        Settings::Set(Launcher::WINDOW_WIDTH_SETTING, std::to_string(options.windowWidth));
-        Settings::Set(Launcher::WINDOW_HEIGHT_SETTING, std::to_string(options.windowHeight));
-
-        const int density = Platform::ConfiguredDensity((uint32_t)options.windowWidth, (uint32_t)options.windowHeight);
-        Settings::Set(Platform::DENSITY_SETTING, std::to_string(density));
-
-        if (gVerboseConsole)
-        {
-            fprintf(stderr, "[launcher] the guest gets a %s %dx%d window at %d dpi, so it measures %d by %d dp\n",
-                    options.landscape ? "landscape" : "portrait", options.windowWidth, options.windowHeight, density,
-                    options.windowWidth * Platform::DENSITY_DEFAULT / density,
-                    options.windowHeight * Platform::DENSITY_DEFAULT / density);
-        }
-    }
 
     if (!ArtRuntime::PathExists(options.hostRoot)) return Result::HostRootMissing;
     if (!ArtRuntime::PathExists(options.frameworkJar)) return Result::FrameworkJarMissing;
@@ -2143,13 +2220,6 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
     }
 
     LogGuard logGuard;
-
-    if (!options.translateOnly)
-    {
-        fprintf(stderr, "[acl] %s, %s %dx%d at %d dpi\n", options.apkPath.c_str(), options.landscape ? "landscape" : "portrait",
-                options.windowWidth, options.windowHeight,
-                Platform::ConfiguredDensity((uint32_t)options.windowWidth, (uint32_t)options.windowHeight));
-    }
 
     bool mayExecutePrograms = true;
 
@@ -2174,6 +2244,7 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
     }
 
     ConfineBeforeParsing(options, mayExecutePrograms);
+    ConfigureWindow(options);
 
     ApkSignature::Info signingInfo;
     ApkSignature::Result signingResult = ApkSignature::Verify(options.apkPath, signingInfo);
@@ -2472,7 +2543,7 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
         fprintf(stderr, "[launcher] the libraries are translated as the app loads them, so this process keeps the ability to link\n");
     }
 
-    ConfineAfterTranslation(mayExecutePrograms && PretranslationRequested(options) && !gPretranslationDeclined);
+    ConfineAfterTranslation(options, mayExecutePrograms && PretranslationRequested(options) && !gPretranslationDeclined);
 
     fprintf(stderr, "[acl] %s %s, signed by %s\n", package.manifest.packageName.c_str(),
             package.manifest.versionName.empty() ? "" : package.manifest.versionName.c_str(),

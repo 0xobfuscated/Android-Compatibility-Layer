@@ -59,7 +59,7 @@ extern "C"
     bool AndroidfwApkGetResourceValue(AndroidfwApk* apk, uint32_t resourceId, int32_t* outType, uint32_t* outData, uint32_t* outResourceId);
     int AndroidfwApkGetArraySize(AndroidfwApk* apk, uint32_t resourceId);
     bool AndroidfwApkGetArrayEntry(AndroidfwApk* apk, uint32_t resourceId, int index, int32_t* outType, uint32_t* outData,
-                                   uint32_t* outResourceId);
+                                   uint32_t* outResourceId, int* outCookie);
 
     typedef struct AndroidfwZip AndroidfwZip;
 

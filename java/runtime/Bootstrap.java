@@ -118,6 +118,7 @@ public final class Bootstrap
         info.seInfo = "default:targetSdkVersion=" + nativeTargetSdkVersion();
         info.minSdkVersion = nativeMinSdkVersion();
         info.targetSdkVersion = nativeTargetSdkVersion();
+        info.icon = nativeIcon();
         if (nativeDebuggable()) info.flags |= ApplicationInfo.FLAG_DEBUGGABLE;
         if (nativeExtractNativeLibs()) info.flags |= ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
 
@@ -285,6 +286,7 @@ public final class Bootstrap
         int densityDpi = intProperty(android.view.WindowManagerImpl.DENSITY_SETTING, android.util.DisplayMetrics.DENSITY_DEFAULT);
         base.updateMetricsForWindow(width, height, densityDpi);
         Configurations.attach(base);
+        showIcon(window, base);
 
         Log.i(TAG, "display: " + width + "x" + height + " at " + densityDpi + " dpi, "
                    + base.getResources().getConfiguration().screenWidthDp + "x"
@@ -706,6 +708,24 @@ public final class Bootstrap
         return (AppComponentFactory)loader.loadClass(className).getDeclaredConstructor().newInstance();
     }
 
+    private static void showIcon(WindowBridge window, ContextImpl base)
+    {
+        ApplicationInfo info = base.getApplicationInfo();
+        if (info.icon == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            window.setIcon(base.getPackageManager().getApplicationIcon(info));
+        }
+        catch (RuntimeException cause)
+        {
+            Log.w(TAG, "the window keeps the default icon", cause);
+        }
+    }
+
     private static String processNameFor(ApplicationInfo applicationInfo, String declared)
     {
         String main = applicationInfo.processName != null ? applicationInfo.processName : applicationInfo.packageName;
@@ -836,6 +856,8 @@ public final class Bootstrap
     private static native int nativeMinSdkVersion();
 
     private static native int nativeTargetSdkVersion();
+
+    private static native int nativeIcon();
 
     private static native boolean nativeDebuggable();
 

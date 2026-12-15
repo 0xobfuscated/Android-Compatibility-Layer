@@ -320,7 +320,7 @@ struct FunctionOptimizer
     llvm::PassBuilder passBuilder;
     llvm::FunctionPassManager passes;
 
-    explicit FunctionOptimizer(LlvmBackend::Tier tier)
+    FunctionOptimizer()
     {
         passBuilder.registerModuleAnalyses(moduleAnalyses);
         passBuilder.registerCGSCCAnalyses(callGraphAnalyses);
@@ -328,8 +328,7 @@ struct FunctionOptimizer
         passBuilder.registerLoopAnalyses(loopAnalyses);
         passBuilder.crossRegisterProxies(loopAnalyses, functionAnalyses, callGraphAnalyses, moduleAnalyses);
 
-        llvm::OptimizationLevel level = tier == LlvmBackend::Tier::Optimized ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O2;
-        passes = passBuilder.buildFunctionSimplificationPipeline(level, llvm::ThinOrFullLTOPhase::None);
+        passes = passBuilder.buildFunctionSimplificationPipeline(llvm::OptimizationLevel::O3, llvm::ThinOrFullLTOPhase::None);
     }
 
     void Run(llvm::Function& function)
@@ -354,7 +353,12 @@ static void DropUnwindTables(llvm::Module& module)
 
 static void OptimizeFunction(llvm::Function& function, LlvmBackend::Tier tier)
 {
-    FunctionOptimizer optimizer(tier);
+    if (tier != LlvmBackend::Tier::Optimized)
+    {
+        return;
+    }
+
+    FunctionOptimizer optimizer;
     optimizer.Run(function);
 }
 
@@ -3538,7 +3542,27 @@ LlvmBackend::Result LlvmBackend::Initialize(const Configuration& configuration, 
     LlvmBackendSession* implementation = new LlvmBackendSession();
     implementation->configuration = configuration;
 
-    llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>> built = llvm::orc::LLJITBuilder().setSupportConcurrentCompilation(true).create();
+    llvm::Expected<llvm::orc::JITTargetMachineBuilder> machineBuilder = llvm::orc::JITTargetMachineBuilder::detectHost();
+    if (!machineBuilder)
+    {
+        llvm::consumeError(machineBuilder.takeError());
+        delete implementation;
+        return Result::CodegenFailed;
+    }
+
+    if (configuration.tier == LlvmBackend::Tier::Optimized)
+    {
+        machineBuilder->setCodeGenOptLevel(llvm::CodeGenOptLevel::Default);
+    }
+    else
+    {
+        machineBuilder->setCodeGenOptLevel(llvm::CodeGenOptLevel::None);
+    }
+
+    llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>> built = llvm::orc::LLJITBuilder()
+                                                                 .setJITTargetMachineBuilder(std::move(*machineBuilder))
+                                                                 .setSupportConcurrentCompilation(true)
+                                                                 .create();
     if (!built)
     {
         llvm::consumeError(built.takeError());

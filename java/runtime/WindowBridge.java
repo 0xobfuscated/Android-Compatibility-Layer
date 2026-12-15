@@ -1,6 +1,8 @@
 package runtime;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.os.Looper;
 import android.view.Choreographer;
 import android.view.KeyEvent;
@@ -118,6 +120,22 @@ public final class WindowBridge implements Poller
         if (mHandle == 0) return;
         nativeSetFullscreen(mHandle, fullscreen);
     }
+
+    public void setIcon(Drawable icon)
+    {
+        if (mHandle == 0 || icon == null)
+        {
+            return;
+        }
+
+        Bitmap bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888);
+        icon.setBounds(0, 0, ICON_SIZE, ICON_SIZE);
+        icon.draw(new Canvas(bitmap));
+        nativeSetIcon(mHandle, bitmap.nativeHandle());
+        bitmap.recycle();
+    }
+
+    private static final int ICON_SIZE = 128;
 
     public static final float FALLBACK_REFRESH_RATE = 60.0f;
 
@@ -335,6 +353,8 @@ public final class WindowBridge implements Poller
     private static native boolean nativeDisplayMode(long handle, int[] modeOut);
 
     private static native void nativeSetFullscreen(long handle, boolean fullscreen);
+
+    private static native void nativeSetIcon(long handle, long bitmap);
 
     private static native void nativeClose(long handle);
 

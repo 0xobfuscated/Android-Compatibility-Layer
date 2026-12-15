@@ -426,6 +426,16 @@ static AbiBridge::Signature MakeSignature(AbiBridge::Argument returnValue, const
     return signature;
 }
 
+static uint32_t SwapShort(uint32_t value)
+{
+    return __builtin_bswap16((uint16_t)value);
+}
+
+static uint32_t SwapWord(uint32_t value)
+{
+    return __builtin_bswap32(value);
+}
+
 static uint64_t IgnoredRegistration(uint64_t first, uint64_t second, uint64_t third)
 {
     (void)first;
@@ -434,9 +444,20 @@ static uint64_t IgnoredRegistration(uint64_t first, uint64_t second, uint64_t th
     return 0;
 }
 
-static void GuestAbort(void)
+static AbiBridge::Result AbortHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor&)
 {
-    fprintf(stderr, "[guestlibc] the guest called abort()\n");
+    uint64_t caller = registers.general[30];
+    GuestRuntime::Description description;
+    if (GuestRuntime::DescribeAddress(*(GuestRuntime::Instance*)context, caller, description) == GuestRuntime::Result::Ok)
+    {
+        fprintf(stderr, "[guestlibc] the guest called abort() from %s+0x%llx (%s)\n", description.soname.c_str(),
+                (unsigned long long)(caller - description.moduleBase), description.symbolName.c_str());
+    }
+    else
+    {
+        fprintf(stderr, "[guestlibc] the guest called abort() from %016llx\n", (unsigned long long)caller);
+    }
+
     abort();
 }
 
@@ -2909,15 +2930,9 @@ static AbiBridge::Result DeniedCallHandler(void* context, GuestState::Registers&
     return AbiBridge::Result::Ok;
 }
 
-static AbiBridge::Result ProtectMemoryHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+static int ProtectGuestMemory(void* context, uint64_t address, uint64_t length, int32_t protection)
 {
-    (void)memory;
-
     GuestRuntime::Instance& instance = *(GuestRuntime::Instance*)context;
-
-    uint64_t address = registers.general[0];
-    uint64_t length = registers.general[1];
-    int32_t protection = (int32_t)registers.general[2];
 
     GuestState::GuestAddress arenaBase{};
     uint64_t arenaLength = 0;
@@ -2928,17 +2943,7 @@ static AbiBridge::Result ProtectMemoryHandler(void* context, GuestState::Registe
 
     if (!insideArena)
     {
-        registers.general[0] = (uint64_t)(int64_t)HostBridge::ProtectMemory((void*)address, length, protection);
-        return AbiBridge::Result::Ok;
-    }
-
-    const AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(instance);
-    if (AbiBridge::IsGuestStub(registry, (GuestState::GuestAddress)address) ||
-        AbiBridge::IsGuestStub(registry, (GuestState::GuestAddress)(address + length - 1)))
-    {
-        errno = EACCES;
-        registers.general[0] = (uint64_t)(int64_t)-1;
-        return AbiBridge::Result::Ok;
+        return HostBridge::ProtectMemory((void*)address, length, protection);
     }
 
     GuestRuntime::Result changed = GuestRuntime::Protect(instance, (GuestState::GuestAddress)address, length, (protection & PROT_READ) != 0,
@@ -2947,11 +2952,15 @@ static AbiBridge::Result ProtectMemoryHandler(void* context, GuestState::Registe
     if (changed != GuestRuntime::Result::Ok)
     {
         errno = ENOMEM;
-        registers.general[0] = (uint64_t)(int64_t)-1;
-        return AbiBridge::Result::Ok;
+        return -1;
     }
 
-    registers.general[0] = 0;
+    return 0;
+}
+
+static AbiBridge::Result ProtectMemoryHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor&)
+{
+    registers.general[0] = (uint64_t)(int64_t)ProtectGuestMemory(context, registers.general[0], registers.general[1], (int32_t)registers.general[2]);
     return AbiBridge::Result::Ok;
 }
 
@@ -3527,8 +3536,22 @@ static AbiBridge::Result DescribeAddressHandler(void* context, GuestState::Regis
     GuestRuntime::Description description;
     if (GuestRuntime::DescribeAddress(instance, address, description) != GuestRuntime::Result::Ok)
     {
-        registers.general[0] = 0;
-        return AbiBridge::Result::Ok;
+        const AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(instance);
+        if (!AbiBridge::IsGuestStub(registry, (GuestState::GuestAddress)address))
+        {
+            registers.general[0] = 0;
+            return AbiBridge::Result::Ok;
+        }
+
+        description.path = GuestRuntime::LIBC_PATH;
+        description.moduleBase = (uint64_t)AbiBridge::StubRegionBase(registry) - GuestRuntime::STUB_HEADER_BYTES;
+
+        const AbiBridge::Trampoline* trampoline = AbiBridge::LookupTrampoline(registry, (GuestState::GuestAddress)(address - address % AbiBridge::STUB_STRIDE_BYTES));
+        if (trampoline)
+        {
+            description.symbolName = trampoline->symbolName;
+            description.symbolAddress = (uint64_t)trampoline->guestStubAddress;
+        }
     }
 
     uint64_t entry[4] = {PublishGuestString(instance, description.path), description.moduleBase, 0, 0};
@@ -3758,6 +3781,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
     GuestRuntime::ArenaBounds(instance, guestMemoryBase, guestMemoryLength);
     HostBridge::SetGuestMemoryRange((uint64_t)guestMemoryBase, guestMemoryLength);
     HostBridge::SetCodeInvalidator(&InvalidateGuestCode, &instance);
+    GuestSyscall::SetMemoryProtector(&ProtectGuestMemory, &instance);
     HostBridge::SetMapsProvider(&GuestMaps, &instance);
 
     GuestState::GuestAddress streams{};
@@ -3831,7 +3855,6 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"strncpy", (void*)&HostBridge::StringCopyBounded, pointer, {pointer, pointer, word}, 3},
         {"strchr", (void*)&HostBridge::FindCharacter, pointer, {pointer, integer}, 2},
         {"puts", (void*)&HostBridge::WriteLine, integer, {pointer}, 1},
-        {"abort", (void*)&GuestAbort, VoidArgument(), {}, 0},
         {"__cxa_atexit", (void*)&IgnoredRegistration, integer, {pointer, pointer, pointer}, 3},
         {"__cxa_finalize", (void*)&IgnoredRegistration, VoidArgument(), {pointer}, 1},
         {"__register_atfork", (void*)&IgnoredRegistration, integer, {pointer, pointer, pointer}, 3},
@@ -4151,9 +4174,15 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"__FD_SET_chk", (void*)&HostBridge::MarkDescriptorSet, VoidArgument(), {integer, pointer, word}, 3},
         {"__FD_ISSET_chk", (void*)&HostBridge::DescriptorIsSet, integer, {integer, pointer, word}, 3},
         {"inet_addr", (void*)&HostBridge::AddressFromText, integer, {pointer}, 1},
+        {"htons", (void*)&SwapShort, integer, {integer}, 1},
+        {"ntohs", (void*)&SwapShort, integer, {integer}, 1},
+        {"htonl", (void*)&SwapWord, integer, {integer}, 1},
+        {"ntohl", (void*)&SwapWord, integer, {integer}, 1},
         {"inet_ntop", (void*)&HostBridge::AddressToText, pointer, {integer, pointer, pointer, integer}, 4},
         {"inet_pton", (void*)&HostBridge::AddressFromTextInto, integer, {integer, pointer, pointer}, 3},
         {"if_nametoindex", (void*)&HostBridge::InterfaceIndex, integer, {pointer}, 1},
+        {"getifaddrs", (void*)&HostBridge::InterfaceAddresses, integer, {pointer}, 1},
+        {"freeifaddrs", (void*)&HostBridge::ReleaseInterfaceAddresses, VoidArgument(), {pointer}, 1},
         {"if_indextoname", (void*)&HostBridge::InterfaceName, pointer, {integer, pointer}, 2},
         {"inflateInit2_", (void*)&HostBridge::DecompressInitialize, integer, {pointer, integer, pointer, integer}, 4},
         {"inflate", (void*)&HostBridge::Decompress, integer, {pointer, integer}, 2},
@@ -4470,6 +4499,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"qsort", &SortArrayHandler, &instance},
         {"bsearch", &SearchArrayHandler, &instance},
         {"dladdr", &DescribeAddressHandler, &instance},
+        {"abort", &AbortHandler, &instance},
         {"__loader_dladdr", &DescribeAddressHandler, &instance},
         {"__loader_dl_iterate_phdr", &IteratePhdrHandler, &instance},
         {"mprotect", &ProtectMemoryHandler, &instance},

@@ -357,6 +357,8 @@ namespace HostBridge
     const char* AddressToText(int32_t family, const void* address, char* buffer, uint32_t size);
     int32_t AddressFromTextInto(int32_t family, const char* text, void* address);
     uint32_t InterfaceIndex(const char* name);
+    int32_t InterfaceAddresses(void* first);
+    void ReleaseInterfaceAddresses(void* first);
     char* InterfaceName(uint32_t index, char* name);
 
     int32_t DecompressInitialize(void* stream, int32_t windowBits, const char* version, int32_t size);

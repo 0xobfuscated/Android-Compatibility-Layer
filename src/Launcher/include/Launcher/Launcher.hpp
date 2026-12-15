@@ -44,8 +44,10 @@ namespace Launcher
     inline constexpr const char* APP_USER_ID_SETTING = "app-user-id";
     inline constexpr const char* WINDOW_WIDTH_SETTING = Platform::WINDOW_WIDTH_SETTING;
     inline constexpr const char* WINDOW_HEIGHT_SETTING = Platform::WINDOW_HEIGHT_SETTING;
-    inline constexpr int PORTRAIT_WINDOW_WIDTH = 1080;
-    inline constexpr int PORTRAIT_WINDOW_HEIGHT = 2400;
+    inline constexpr int PORTRAIT_WINDOW_WIDTH = 450;
+    inline constexpr int PORTRAIT_WINDOW_HEIGHT = 900;
+    inline constexpr int LANDSCAPE_WINDOW_WIDTH = 1280;
+    inline constexpr int LANDSCAPE_WINDOW_HEIGHT = 720;
     inline constexpr const char* RENDER_DEVICE_DIRECTORY = "/dev/dri";
     inline constexpr const char* RENDER_NODE_PREFIX = "renderD";
     inline constexpr const char* AUDIO_SOCKETS[] = {"pipewire-0", "pipewire-0-manager"};
@@ -82,6 +84,7 @@ namespace Launcher
         bool nativeAbiRequested = false;
         bool traceJni = false;
         bool landscape = false;
+        bool orientationRequested = false;
         bool presentWithoutWaiting = false;
         bool reportFrameRate = false;
         bool decorated = false;

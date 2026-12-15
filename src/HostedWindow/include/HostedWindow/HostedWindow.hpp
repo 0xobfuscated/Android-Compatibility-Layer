@@ -133,6 +133,7 @@ namespace HostedWindow
 
     Result SetFullscreen(Session& session, bool fullscreen);
     Result SetTitle(Session& session, const char* title);
+    bool SetIcon(Session& session, const std::string& pixels);
 
     bool SetClipboardText(Session& session, const std::string& text);
     bool ClearClipboard(Session& session);

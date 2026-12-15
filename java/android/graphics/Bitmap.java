@@ -478,7 +478,7 @@ public final class Bitmap implements Parcelable
         return copy;
     }
 
-    long nativeHandle()
+    public long nativeHandle()
     {
         return mNativeBitmap;
     }

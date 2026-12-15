@@ -216,11 +216,22 @@ static AheadOfTime::Result DiscoverRanges(GuestRuntime::Instance& runtime, uint3
 
     LlvmBackend::ReturnFreedMemory();
 
+    auto holdsCode = [library](uint64_t address) {
+        return std::any_of(library->segments.begin(), library->segments.end(), [address](const ElfLoader::Segment& segment) {
+            return segment.executable && address >= (uint64_t)segment.guestAddress && address - (uint64_t)segment.guestAddress < segment.length;
+        });
+    };
+
     std::vector<CodeMap::FunctionRange> bounded;
     for (const CodeMap::FunctionRange& range : ranges)
     {
         for (uint64_t at = (uint64_t)range.startAddress; at < (uint64_t)range.endAddress; at += 4096)
         {
+            if (!holdsCode(at))
+            {
+                continue;
+            }
+
             CodeMap::FunctionRange part = range;
             part.startAddress = (GuestState::GuestAddress)at;
             part.endAddress = (GuestState::GuestAddress)std::min(at + 4096, (uint64_t)range.endAddress);
@@ -594,7 +605,7 @@ AheadOfTime::Result AheadOfTime::Translate(GuestRuntime::Instance& runtime, uint
     if (placed) CodeMap::ExecutableRange(*placed, executableStart, executableEnd);
 
     char version[256];
-    snprintf(version, sizeof(version), "%s-%s-%016llx-%016llx", TRANSLATOR_VERSION, LlvmBackend::HostCpuName().c_str(),
+    snprintf(version, sizeof(version), "%s-%s-%016llx-%016llx", ACL_TRANSLATOR_VERSION, LlvmBackend::HostCpuName().c_str(),
              (unsigned long long)arenaBase, (unsigned long long)loadBias);
     cacheConfiguration.runtimeVersion = version;
 

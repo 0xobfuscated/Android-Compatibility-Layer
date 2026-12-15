@@ -10,8 +10,14 @@
 namespace Arm64Decoder
 {
     inline constexpr int INSTRUCTION_SIZE_BYTES = 4;
+    inline constexpr uint64_t HOST_STUB_STRIDE_BYTES = 16;
     inline constexpr size_t MAX_EMITTED_PER_INSTRUCTION = 64;
     inline constexpr uint64_t DEFAULT_MAX_BLOCK_INSTRUCTIONS = 4096;
+
+    inline constexpr uint32_t HostCallEncoding(uint32_t stubIndex)
+    {
+        return 0xD4000002u | ((stubIndex & 0xFFFFu) << 5);
+    }
 
     enum class Result : uint8_t
     {
@@ -39,6 +45,7 @@ namespace Arm64Decoder
         uint64_t regionEndAddress = 0;
         bool trapOnUndecodable = false;
         bool reportUndecodable = false;
+        uint64_t hostCallBase = 0;
     };
 
     void ResetStatistics(Context& context);

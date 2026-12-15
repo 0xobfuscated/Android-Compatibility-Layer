@@ -12,7 +12,6 @@ namespace AheadOfTime
     inline constexpr const char* LINKER_SETTING = "linker";
     inline constexpr const char* LINKER_LIBRARY_PATH_SETTING = "linker-library-path";
     inline constexpr const char* DEFAULT_LINKER = "ld.lld";
-    inline constexpr const char* TRANSLATOR_VERSION = "acl-translator-1";
 
     inline constexpr uint64_t DECODE_BUDGET_MEGABYTES = 1536;
     inline constexpr uint64_t BYTES_PER_GUEST_INSTRUCTION = 1024;

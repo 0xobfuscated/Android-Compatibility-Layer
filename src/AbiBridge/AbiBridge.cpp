@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-static constexpr uint64_t STUB_STRIDE_BYTES = 16;
+using AbiBridge::STUB_STRIDE_BYTES;
 static constexpr int UNIVERSAL_INTEGER_SLOTS = 16;
 static constexpr int UNIVERSAL_VECTOR_SLOTS = 8;
 static constexpr int GENERAL_ARGUMENT_REGISTERS = 8;
@@ -229,6 +229,17 @@ bool AbiBridge::IsGuestStub(const Registry& registry, GuestState::GuestAddress a
 
     uint64_t raw = (uint64_t)address;
     return raw >= implementation->stubBase && raw < implementation->stubBase + implementation->stubLength;
+}
+
+GuestState::GuestAddress AbiBridge::StubRegionBase(const Registry& registry)
+{
+    const AbiBridgeRegistry* implementation = Implementation(registry);
+    if (!implementation)
+    {
+        return GuestState::GuestAddress{};
+    }
+
+    return (GuestState::GuestAddress)implementation->stubBase;
 }
 
 AbiBridge::Result AbiBridge::LookupGuestStub(const Registry& registry, const std::string& symbolName, GuestState::GuestAddress& guestStubAddress)

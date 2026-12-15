@@ -14,7 +14,7 @@
 
 static bool KindIsKnown(ControlChannel::MessageKind kind)
 {
-    return kind > ControlChannel::MessageKind::Invalid && kind <= ControlChannel::MessageKind::ReadClipboard;
+    return kind > ControlChannel::MessageKind::Invalid && kind <= ControlChannel::MessageKind::SetIcon;
 }
 
 static void TerminateText(char* text, uint32_t capacity)
@@ -391,6 +391,7 @@ const char* ControlChannel::MessageKindName(MessageKind kind)
         case MessageKind::Exit: return "Exit";
         case MessageKind::SetClipboard: return "SetClipboard";
         case MessageKind::ReadClipboard: return "ReadClipboard";
+        case MessageKind::SetIcon: return "SetIcon";
     }
 
     return "Unknown";

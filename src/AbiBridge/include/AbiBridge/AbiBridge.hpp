@@ -9,6 +9,7 @@ namespace AbiBridge
 {
     inline constexpr int MAX_ARGUMENTS = 32;
     inline constexpr uint32_t ARGUMENT_SLOT_BYTES = 16;
+    inline constexpr uint64_t STUB_STRIDE_BYTES = 16;
 
     static_assert(MAX_ARGUMENTS <= 255, "totalArgumentCount is a uint8_t and must be able to hold MAX_ARGUMENTS");
 
@@ -120,6 +121,7 @@ namespace AbiBridge
 
     bool IsProxyLibrary(const Registry& registry, const std::string& soname);
     bool IsGuestStub(const Registry& registry, GuestState::GuestAddress address);
+    GuestState::GuestAddress StubRegionBase(const Registry& registry);
 
     Result LookupGuestStub(const Registry& registry, const std::string& symbolName, GuestState::GuestAddress& guestStubAddress);
     Result LookupGuestData(const Registry& registry, const std::string& symbolName, GuestState::GuestAddress& guestAddress);

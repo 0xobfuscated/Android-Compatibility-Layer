@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
@@ -548,6 +549,54 @@ static void TestOverlongEntryName()
     Apk::Close(accepted);
 }
 
+static void TestConcurrentResources(const char* apkPath)
+{
+    Apk::Package package;
+    CheckResult(Apk::Open(apkPath, "", package), Apk::Result::Ok, "the resource archive opens");
+
+    bool matched[4] = {};
+    std::vector<std::thread> readers;
+    for (bool& ok : matched)
+    {
+        readers.emplace_back([&package, &ok]() {
+            ok = true;
+            for (int round = 0; round < 20000 && ok; ++round)
+            {
+                std::string name;
+                ok = Apk::GetString(package, 0x7f0f001c, name) == Apk::Result::Ok && name == "HelloWorld";
+            }
+        });
+    }
+    for (std::thread& reader : readers)
+    {
+        reader.join();
+    }
+
+    Check(matched[0] && matched[1] && matched[2] && matched[3], "threads that read resources at once all get the right string");
+    Apk::Close(package);
+}
+
+static void TestPreferredOrientation()
+{
+    Apk::Package package;
+    Check(!Apk::PrefersLandscape(package), "an app with no launcher activity gets a portrait window");
+
+    Apk::ActivityInfo game;
+    game.className = "app.Game";
+    game.screenOrientation = Apk::ORIENTATION_SENSOR_LANDSCAPE;
+
+    Apk::ActivityInfo alias;
+    alias.className = "app.Launcher";
+    alias.targetActivity = "app.Game";
+    alias.isLauncher = true;
+
+    package.manifest.activities = {game, alias};
+    Check(Apk::PrefersLandscape(package), "a launcher alias takes its target's landscape orientation");
+
+    package.manifest.activities[0].screenOrientation = -1;
+    Check(!Apk::PrefersLandscape(package), "an unspecified orientation gets a portrait window");
+}
+
 static void RemoveTree(const std::string& path)
 {
     if (path.empty()) return;
@@ -575,8 +624,14 @@ static void RemoveTree(const std::string& path)
     rmdir(path.c_str());
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc != 2)
+    {
+        printf("usage: %s <apk with resources>\n", argv[0]);
+        return 1;
+    }
+
     std::string templatePath = "/tmp/acl-apk-zip-XXXXXX";
 
     std::vector<char> mutablePath(templatePath.begin(), templatePath.end());
@@ -590,6 +645,7 @@ int main()
     gWorkDirectory = mutablePath.data();
 
     TestSafeNames();
+    TestPreferredOrientation();
     TestEnumeration();
     TestDexOrdinals();
     TestDataOffsets();
@@ -601,6 +657,7 @@ int main()
     TestSymlinkDestination();
     TestIdempotentEnumeration();
     TestOverlongEntryName();
+    TestConcurrentResources(argv[1]);
 
     RemoveTree(gWorkDirectory);
 

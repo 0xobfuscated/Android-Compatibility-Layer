@@ -43,6 +43,11 @@ namespace Apk
     inline constexpr uint32_t ATTRIBUTE_ENABLED = 0x0101000e;
     inline constexpr uint32_t ATTRIBUTE_PROCESS = 0x01010011;
     inline constexpr uint32_t ATTRIBUTE_LAUNCH_MODE = 0x0101001d;
+    inline constexpr uint32_t ATTRIBUTE_SCREEN_ORIENTATION = 0x0101001e;
+    inline constexpr int ORIENTATION_LANDSCAPE = 0;
+    inline constexpr int ORIENTATION_SENSOR_LANDSCAPE = 6;
+    inline constexpr int ORIENTATION_REVERSE_LANDSCAPE = 8;
+    inline constexpr int ORIENTATION_USER_LANDSCAPE = 11;
     inline constexpr uint32_t ATTRIBUTE_CONFIG_CHANGES = 0x0101001f;
     inline constexpr uint32_t ATTRIBUTE_DEBUGGABLE = 0x0101000f;
     inline constexpr uint32_t ATTRIBUTE_EXPORTED = 0x01010010;
@@ -123,6 +128,7 @@ namespace Apk
         uint32_t themeResource = 0;
         int launchMode = 0;
         int configChanges = 0;
+        int screenOrientation = -1;
         bool isLauncher = false;
         bool isHome = false;
         bool isSystemUi = false;
@@ -227,6 +233,7 @@ namespace Apk
 
     Result GetString(const Package& package, uint32_t resourceId, std::string& out);
     Result LauncherActivity(const Package& package, std::string& className);
+    bool PrefersLandscape(const Package& package);
 
     Result ParseManifest(void* apkHandle, Manifest& manifest);
     std::string AttributeString(void* xml, int index);

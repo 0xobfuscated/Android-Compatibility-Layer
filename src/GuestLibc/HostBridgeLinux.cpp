@@ -41,6 +41,8 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netpacket/packet.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <pwd.h>
@@ -371,19 +373,36 @@ static auto WithLocale(void* locale, Callable&& body) -> decltype(body())
     return produced;
 }
 
+static size_t AndroidBlockSize(uint64_t size)
+{
+    uint64_t rounded = (size + 15) & ~15ull;
+    if (rounded < size)
+    {
+        return (size_t)size;
+    }
+
+    return (size_t)rounded;
+}
+
 void* HostBridge::AllocateBytes(uint64_t size)
 {
-    return malloc((size_t)size);
+    return malloc(AndroidBlockSize(size));
 }
 
 void* HostBridge::AllocateZeroed(uint64_t count, uint64_t size)
 {
-    return calloc((size_t)count, (size_t)size);
+    uint64_t total = 0;
+    if (__builtin_mul_overflow(count, size, &total))
+    {
+        return calloc((size_t)count, (size_t)size);
+    }
+
+    return calloc(1, AndroidBlockSize(total));
 }
 
 void* HostBridge::ResizeAllocation(void* block, uint64_t size)
 {
-    return realloc(block, (size_t)size);
+    return realloc(block, AndroidBlockSize(size));
 }
 
 void HostBridge::ReleaseAllocation(void* block)
@@ -394,15 +413,22 @@ void HostBridge::ReleaseAllocation(void* block)
 void* HostBridge::AllocateAligned(uint64_t alignment, uint64_t size)
 {
     void* block = nullptr;
-    if (alignment < sizeof(void*)) alignment = sizeof(void*);
-    if (posix_memalign(&block, (size_t)alignment, (size_t)size) != 0) return nullptr;
+    if (alignment < sizeof(void*))
+    {
+        alignment = sizeof(void*);
+    }
+
+    if (posix_memalign(&block, (size_t)alignment, AndroidBlockSize(size)) != 0)
+    {
+        return nullptr;
+    }
 
     return block;
 }
 
 int32_t HostBridge::AllocatePosixAligned(void** out, uint64_t alignment, uint64_t size)
 {
-    return posix_memalign(out, (size_t)alignment, (size_t)size);
+    return posix_memalign(out, (size_t)alignment, AndroidBlockSize(size));
 }
 
 static void InvalidateGuestCode(uint64_t address, uint64_t length);
@@ -2248,6 +2274,33 @@ int32_t HostBridge::AddressFromTextInto(int32_t family, const char* text, void* 
 uint32_t HostBridge::InterfaceIndex(const char* name)
 {
     return if_nametoindex(name);
+}
+
+int32_t HostBridge::InterfaceAddresses(void* first)
+{
+    ifaddrs** found = (ifaddrs**)first;
+    if (getifaddrs(found) != 0)
+    {
+        return -1;
+    }
+
+    for (ifaddrs* item = *found; item; item = item->ifa_next)
+    {
+        if (!item->ifa_addr || item->ifa_addr->sa_family != AF_PACKET)
+        {
+            continue;
+        }
+
+        sockaddr_ll* link = (sockaddr_ll*)item->ifa_addr;
+        memset(link->sll_addr, 0, sizeof(link->sll_addr));
+    }
+
+    return 0;
+}
+
+void HostBridge::ReleaseInterfaceAddresses(void* first)
+{
+    freeifaddrs((ifaddrs*)first);
 }
 
 char* HostBridge::InterfaceName(uint32_t index, char* name)

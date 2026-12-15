@@ -7,7 +7,7 @@
 namespace ControlChannel
 {
     inline constexpr const char* DESCRIPTOR_SETTING = "control-fd";
-    inline constexpr uint32_t PROTOCOL_VERSION = 2;
+    inline constexpr uint32_t PROTOCOL_VERSION = 3;
     inline constexpr int INVALID_FILE_DESCRIPTOR = -1;
     inline constexpr uint32_t FRAME_BUFFER_COUNT = 3;
     inline constexpr uint32_t MAX_FRAME_BUFFERS = 8;
@@ -26,6 +26,8 @@ namespace ControlChannel
     inline constexpr uint32_t PHASE_COUNT = 4;
     inline constexpr size_t MAX_CLIPBOARD_BYTES = 16u << 20;
     inline constexpr int CLIPBOARD_TIMEOUT_MILLIS = 2000;
+    inline constexpr uint32_t ICON_SIZE = 128;
+    inline constexpr size_t ICON_BYTES = (size_t)ICON_SIZE * ICON_SIZE * 4;
 
     enum class Result : uint8_t
     {
@@ -65,7 +67,8 @@ namespace ControlChannel
         LaunchPackage,
         Exit,
         SetClipboard,
-        ReadClipboard
+        ReadClipboard,
+        SetIcon
     };
 
     enum class InputKind : uint8_t

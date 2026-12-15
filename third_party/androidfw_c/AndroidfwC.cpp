@@ -1,6 +1,7 @@
 #include "AndroidfwC.h"
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 
 struct AndroidfwApk
 {
+    std::recursive_mutex lock;
     android::AssetManager2 assetManager;
     std::vector<android::AssetManager2::ApkAssetsPtr> assets;
     android::ApkAssetsCookie applicationCookie = android::kInvalidCookie;
@@ -138,6 +140,7 @@ bool AndroidfwApkHasFramework(AndroidfwApk* apk)
 int AndroidfwApkGetResourceName(AndroidfwApk* apk, uint32_t resourceId, char* out, int outSize)
 {
     if (!apk) return ANDROIDFW_ABSENT;
+    std::scoped_lock guard(apk->lock);
 
     auto name = apk->assetManager.GetResourceName(resourceId);
     if (!name.has_value()) return ANDROIDFW_ABSENT;
@@ -163,6 +166,7 @@ int AndroidfwApkGetResourceName(AndroidfwApk* apk, uint32_t resourceId, char* ou
 bool AndroidfwApkGetResourceValue(AndroidfwApk* apk, uint32_t resourceId, int32_t* outType, uint32_t* outData, uint32_t* outResourceId)
 {
     if (!apk || !outType || !outData) return false;
+    std::scoped_lock guard(apk->lock);
 
     auto selected = apk->assetManager.GetResource(resourceId, true);
     if (!selected.has_value()) return false;
@@ -179,6 +183,7 @@ bool AndroidfwApkGetResourceValue(AndroidfwApk* apk, uint32_t resourceId, int32_
 int AndroidfwApkGetArraySize(AndroidfwApk* apk, uint32_t resourceId)
 {
     if (!apk) return -1;
+    std::scoped_lock guard(apk->lock);
 
     auto bag = apk->assetManager.GetBag(resourceId);
     if (!bag.has_value()) return -1;
@@ -187,9 +192,10 @@ int AndroidfwApkGetArraySize(AndroidfwApk* apk, uint32_t resourceId)
 }
 
 bool AndroidfwApkGetArrayEntry(AndroidfwApk* apk, uint32_t resourceId, int index, int32_t* outType, uint32_t* outData,
-                               uint32_t* outResourceId)
+                               uint32_t* outResourceId, int* outCookie)
 {
     if (!apk || index < 0 || !outType || !outData) return false;
+    std::scoped_lock guard(apk->lock);
 
     auto bag = apk->assetManager.GetBag(resourceId);
     if (!bag.has_value()) return false;
@@ -207,14 +213,30 @@ bool AndroidfwApkGetArrayEntry(AndroidfwApk* apk, uint32_t resourceId, int index
     {
         *outType = value.type;
         *outData = value.data;
-        if (outResourceId) *outResourceId = value.resid;
+        if (outResourceId)
+        {
+            *outResourceId = value.resid;
+        }
+
+        if (outCookie)
+        {
+            *outCookie = value.cookie;
+        }
 
         return true;
     }
 
     *outType = entry.value.dataType;
     *outData = entry.value.data;
-    if (outResourceId) *outResourceId = 0;
+    if (outResourceId)
+    {
+        *outResourceId = 0;
+    }
+
+    if (outCookie)
+    {
+        *outCookie = entry.cookie;
+    }
 
     return true;
 }
@@ -222,6 +244,7 @@ bool AndroidfwApkGetArrayEntry(AndroidfwApk* apk, uint32_t resourceId, int index
 AndroidfwTheme* AndroidfwThemeCreate(AndroidfwApk* apk)
 {
     if (!apk) return nullptr;
+    std::scoped_lock guard(apk->lock);
 
     auto* theme = new AndroidfwTheme();
     theme->apk = apk;
@@ -237,23 +260,32 @@ void AndroidfwThemeDestroy(AndroidfwTheme* theme)
 bool AndroidfwThemeApplyStyle(AndroidfwTheme* theme, uint32_t resourceId, bool force)
 {
     if (!theme || !theme->theme) return false;
+    std::scoped_lock guard(theme->apk->lock);
     return theme->theme->ApplyStyle(resourceId, force).has_value();
 }
 
 bool AndroidfwThemeSetTo(AndroidfwTheme* target, AndroidfwTheme* source)
 {
     if (!target || !target->theme || !source || !source->theme) return false;
+    std::scoped_lock guard(target->apk->lock, source->apk->lock);
     return target->theme->SetTo(*source->theme).has_value();
 }
 
 void AndroidfwThemeClear(AndroidfwTheme* theme)
 {
-    if (theme && theme->theme) theme->theme->Clear();
+    if (!theme || !theme->theme)
+    {
+        return;
+    }
+
+    std::scoped_lock guard(theme->apk->lock);
+    theme->theme->Clear();
 }
 
 bool AndroidfwThemeResolveAttribute(AndroidfwTheme* theme, uint32_t attributeId, int32_t* outType, uint32_t* outData, uint32_t* outResourceId)
 {
     if (!theme || !theme->theme || !outType || !outData) return false;
+    std::scoped_lock guard(theme->apk->lock);
 
     auto value = theme->theme->GetAttribute(attributeId);
     if (!value.has_value()) return false;
@@ -271,6 +303,7 @@ bool AndroidfwThemeObtainStyled(AndroidfwTheme* theme, AndroidfwXml* xml, uint32
                                 const uint32_t* attributes, int attributeCount, uint32_t* outValues, uint32_t* outIndices)
 {
     if (!theme || !theme->theme || !attributes || attributeCount <= 0 || !outValues) return false;
+    std::scoped_lock guard(theme->apk->lock);
 
     if (xml)
     {
@@ -289,6 +322,7 @@ bool AndroidfwObtainStyledNoTheme(AndroidfwApk* apk, AndroidfwXml* xml, const ui
                                   uint32_t* outIndices)
 {
     if (!apk || !xml || !attributes || attributeCount <= 0 || !outValues) return false;
+    std::scoped_lock guard(apk->lock);
 
     return android::RetrieveAttributes(&apk->assetManager, &xml->tree, const_cast<uint32_t*>(attributes), (size_t)attributeCount, outValues,
                                        outIndices)
@@ -308,6 +342,7 @@ bool AndroidfwApkSetSdkVersion(AndroidfwApk* apk, int sdkVersion)
 bool AndroidfwApkSetConfiguration(AndroidfwApk* apk, int sdkVersion, int densityDpi, int screenWidthDp, int screenHeightDp)
 {
     if (!apk) return false;
+    std::scoped_lock guard(apk->lock);
 
     android::ResTable_config config;
     memset(&config, 0, sizeof(config));
@@ -333,6 +368,7 @@ bool AndroidfwApkSetConfiguration(AndroidfwApk* apk, int sdkVersion, int density
 int AndroidfwApkGetString(AndroidfwApk* apk, uint32_t resourceId, char* out, int outSize)
 {
     if (!apk) return ANDROIDFW_ABSENT;
+    std::scoped_lock guard(apk->lock);
 
     auto selected = apk->assetManager.GetResource(resourceId, true);
     if (!selected.has_value()) return ANDROIDFW_ABSENT;
@@ -497,6 +533,7 @@ struct AndroidfwAsset
 AndroidfwAsset* AndroidfwAssetOpen(AndroidfwApk* apk, const char* path)
 {
     if (!apk || !path) return nullptr;
+    std::scoped_lock guard(apk->lock);
     if (apk->applicationCookie == android::kInvalidCookie) return nullptr;
 
     std::unique_ptr<android::Asset> opened =
@@ -513,6 +550,7 @@ AndroidfwAsset* AndroidfwAssetOpen(AndroidfwApk* apk, const char* path)
 AndroidfwAsset* AndroidfwAssetOpenNonAsset(AndroidfwApk* apk, const char* path)
 {
     if (!apk || !path) return nullptr;
+    std::scoped_lock guard(apk->lock);
     if (apk->applicationCookie == android::kInvalidCookie) return nullptr;
 
     std::unique_ptr<android::Asset> opened =
@@ -562,6 +600,7 @@ int AndroidfwAssetFileDescriptor(AndroidfwAsset* asset, long* outOffset, long* o
 int AndroidfwAssetList(AndroidfwApk* apk, const char* directory, char* out, int outSize)
 {
     if (!apk || !directory) return ANDROIDFW_ABSENT;
+    std::scoped_lock guard(apk->lock);
 
     if (apk->applicationCookie == android::kInvalidCookie) return ANDROIDFW_ABSENT;
 
@@ -591,6 +630,7 @@ int AndroidfwAssetList(AndroidfwApk* apk, const char* directory, char* out, int 
 AndroidfwXml* AndroidfwXmlOpen(AndroidfwApk* apk, const char* assetPath)
 {
     if (!apk || !assetPath) return nullptr;
+    std::scoped_lock guard(apk->lock);
 
     android::ApkAssetsCookie cookie = apk->applicationCookie;
     if (cookie == android::kInvalidCookie) return nullptr;
@@ -605,6 +645,7 @@ AndroidfwXml* AndroidfwXmlOpen(AndroidfwApk* apk, const char* assetPath)
 AndroidfwXml* AndroidfwXmlOpenResource(AndroidfwApk* apk, uint32_t resourceId)
 {
     if (!apk) return nullptr;
+    std::scoped_lock guard(apk->lock);
 
     auto selected = apk->assetManager.GetResource(resourceId, true);
     if (!selected.has_value()) return nullptr;
@@ -629,6 +670,7 @@ AndroidfwXml* AndroidfwXmlOpenResource(AndroidfwApk* apk, uint32_t resourceId)
 AndroidfwXml* AndroidfwXmlOpenBuffer(AndroidfwApk* apk, const void* data, uint32_t length)
 {
     if (!apk || !data || length == 0) return nullptr;
+    std::scoped_lock guard(apk->lock);
 
     auto* xml = new AndroidfwXml(apk->assetManager.GetDynamicRefTableForCookie(apk->applicationCookie));
     if (xml->tree.setTo(data, length, true) != android::NO_ERROR)
@@ -702,6 +744,7 @@ bool AndroidfwXmlAttributeValue(AndroidfwXml* xml, int index, int32_t* outType, 
 int AndroidfwApkGetPooledString(AndroidfwApk* apk, int cookie, uint32_t stringIndex, char* out, int outSize)
 {
     if (!apk) return ANDROIDFW_ABSENT;
+    std::scoped_lock guard(apk->lock);
 
     const android::ResStringPool* pool = apk->assetManager.GetStringPoolForCookie(cookie);
     if (!pool) return ANDROIDFW_ABSENT;
@@ -715,6 +758,7 @@ int AndroidfwApkGetPooledString(AndroidfwApk* apk, int cookie, uint32_t stringIn
 uint32_t AndroidfwApkGetIdentifier(AndroidfwApk* apk, const char* name, const char* defType, const char* defPackage)
 {
     if (!apk || !name) return 0;
+    std::scoped_lock guard(apk->lock);
 
     auto identifier = apk->assetManager.GetResourceId(name, defType ? defType : "", defPackage ? defPackage : "");
     return identifier.has_value() ? identifier.value() : 0;

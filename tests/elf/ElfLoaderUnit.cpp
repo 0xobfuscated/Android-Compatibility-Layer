@@ -43,6 +43,7 @@ struct Blueprint
     uint64_t relocationOffset = TARGET_OFFSET;
     bool unalignedSegmentAlign = false;
     bool overflowingSegment = false;
+    uint64_t relroBytes = 0;
 };
 
 static void Place(std::vector<uint8_t>& image, uint64_t offset, const void* source, uint64_t bytes)
@@ -129,6 +130,16 @@ static std::vector<uint8_t> BuildImage(const Blueprint& blueprint)
         programs.push_back(overflowing);
     }
 
+    if (blueprint.relroBytes != 0)
+    {
+        Elf64_Phdr relro = {};
+        relro.p_type = PT_GNU_RELRO;
+        relro.p_flags = PF_R;
+        relro.p_memsz = blueprint.relroBytes;
+        relro.p_align = 1;
+        programs.push_back(relro);
+    }
+
     if (blueprint.includeDynamic)
     {
         Elf64_Phdr dynamicHeader = {};
@@ -192,10 +203,55 @@ static void Expect(const Blueprint& blueprint, ElfLoader::Result expected, const
     failures += 1;
 }
 
+static void CheckLibcModule()
+{
+    GuestRuntime::Configuration configuration;
+    GuestRuntime::Instance instance;
+    if (GuestRuntime::Create(configuration, instance) != GuestRuntime::Result::Ok)
+    {
+        printf("FAIL the guest runtime did not start\n");
+        failures += 1;
+        return;
+    }
+
+    std::vector<GuestRuntime::Module> modules;
+    GuestRuntime::DescribeModules(instance, modules);
+
+    bool described = false;
+    if (!modules.empty() && modules.back().path == GuestRuntime::LIBC_PATH)
+    {
+        const GuestRuntime::Module& libc = modules.back();
+        const GuestState::MemoryAccessor& memory = GuestRuntime::Memory(instance);
+        Elf64_Ehdr header = {};
+        Elf64_Phdr program = {};
+        memory.Read(memory.context, (GuestState::GuestAddress)libc.loadBias, &header, sizeof(header));
+        memory.Read(memory.context, (GuestState::GuestAddress)libc.programHeaderAddress, &program, sizeof(program));
+        described = memcmp(header.e_ident, ELFMAG, SELFMAG) == 0 && header.e_phnum == 1 && program.p_type == PT_LOAD;
+    }
+
+    GuestRuntime::Destroy(instance);
+
+    if (described)
+    {
+        printf("PASS libc.so is listed as a module with readable headers\n");
+    }
+    else
+    {
+        printf("FAIL libc.so is not listed as a module with readable headers\n");
+        failures += 1;
+    }
+}
+
 int main()
 {
+    CheckLibcModule();
+
     Blueprint valid;
     Expect(valid, ElfLoader::Result::Ok, "a minimal well-formed image loads");
+
+    Blueprint paddedRelro;
+    paddedRelro.relroBytes = 0x8000;
+    Expect(paddedRelro, ElfLoader::Result::Ok, "a RELRO range padded past its segment loads");
 
     Blueprint truncated;
     Expect(truncated, ElfLoader::Result::NotAnElf, "a header shorter than Elf64_Ehdr is rejected", 32);

@@ -79,15 +79,16 @@ static Ir::Value EmitUnary(Ir::Function& function, Ir::Block& block, GuestState:
 static void EmitFlagsFrom(Ir::Function& function, Ir::Block& block, GuestState::GuestAddress address, Ir::Opcode nzcvOpcode, Ir::Value left,
                           Ir::Value right, Ir::Value carryIn, Ir::ValueType type)
 {
+    Ir::Value flags = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int32);
     Ir::Instruction& compute = Append(block, nzcvOpcode, address, type);
     compute.operands[0] = left;
     compute.operands[1] = right;
     compute.operands[2] = carryIn;
     compute.operandCount = 3;
-    compute.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int32);
+    compute.result = flags;
 
     Ir::Instruction& write = Append(block, Ir::Opcode::WriteFlags, address, Ir::ValueType::Int32);
-    write.operands[0] = compute.result;
+    write.operands[0] = flags;
     write.operandCount = 1;
 }
 
@@ -765,23 +766,33 @@ static Arm64Decoder::Result DecodeDataProcessingRegister(Ir::Function& function,
 
         Ir::Value left = EmitReadGeneral(function, block, address, rn, type, false);
         Ir::Value right = EmitReadGeneral(function, block, address, rm, type, false);
-        Ir::Instruction& flags = Append(block, Ir::Opcode::ReadFlags, address, Ir::ValueType::Int32);
-        flags.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int32);
+        Ir::Value flags = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int32);
+        Append(block, Ir::Opcode::ReadFlags, address, Ir::ValueType::Int32).result = flags;
 
-        Ir::Instruction& compute = Append(block, subtract ? Ir::Opcode::SubtractWithBorrow : Ir::Opcode::AddWithCarry, address, type);
+        Ir::Opcode opcode = Ir::Opcode::AddWithCarry;
+        Ir::Opcode nzcv = Ir::Opcode::ComputeNzcvAdd;
+        if (subtract)
+        {
+            opcode = Ir::Opcode::SubtractWithBorrow;
+            nzcv = Ir::Opcode::ComputeNzcvSubtract;
+        }
+
+        Ir::Value result = Ir::MakeValue(AllocateValue(function), type);
+        Ir::Instruction& compute = Append(block, opcode, address, type);
         compute.operands[0] = left;
         compute.operands[1] = right;
-        compute.operands[2] = flags.result;
+        compute.operands[2] = flags;
         compute.operandCount = 3;
-        compute.result = Ir::MakeValue(AllocateValue(function), type);
+        compute.result = result;
 
         if (setFlags)
         {
-            EmitFlagsFrom(function, block, address, subtract ? Ir::Opcode::ComputeNzcvSubtract : Ir::Opcode::ComputeNzcvAdd, left, right,
-                          flags.result, type);
+            Ir::Value carryBit = EmitConstant(function, block, address, __builtin_ctz(GuestState::FLAG_CARRY), Ir::ValueType::Int32);
+            Ir::Value carry = EmitBinary(function, block, address, Ir::Opcode::ShiftRightLogical, flags, carryBit, Ir::ValueType::Int32);
+            EmitFlagsFrom(function, block, address, nzcv, left, right, carry, type);
         }
 
-        EmitWriteGeneral(block, address, rd, compute.result, type, false);
+        EmitWriteGeneral(block, address, rd, result, type, false);
         return Arm64Decoder::Result::Ok;
     }
 
@@ -1085,6 +1096,21 @@ static uint64_t ExpandSimdImmediate(uint32_t op, uint32_t cmode, uint64_t abcdef
     }
 
     return immediate;
+}
+
+static uint8_t CompareLaneCount(bool scalarForm, bool wide, Ir::LaneWidth laneWidth)
+{
+    if (scalarForm)
+    {
+        return 1;
+    }
+
+    if (wide)
+    {
+        return (uint8_t)(16 / Ir::LaneSizeInBytes(laneWidth));
+    }
+
+    return (uint8_t)(8 / Ir::LaneSizeInBytes(laneWidth));
 }
 
 static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, Ir::Block& block, uint32_t encoding, GuestState::GuestAddress address)
@@ -2387,12 +2413,22 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         return Arm64Decoder::Result::Ok;
     }
 
-    if ((encoding & 0x9f20fc00u) == 0x0e208c00u)
+    const bool scalarForm = (encoding & 0x50000000u) == 0x50000000u;
+
+    if ((encoding & 0x9f20fc00u) == 0x0e208c00u || (encoding & 0xdf20fc00u) == 0x5e208c00u)
     {
         uint32_t size = (encoding >> 22) & 0x3;
         bool unsignedForm = ((encoding >> 29) & 1) != 0;
 
-        if (size == 3 && !wide) return Arm64Decoder::Result::Unallocated;
+        if (size == 3 && !wide)
+        {
+            return Arm64Decoder::Result::Unallocated;
+        }
+
+        if (scalarForm && size != 3)
+        {
+            return Arm64Decoder::Result::Unallocated;
+        }
 
         Ir::LaneWidth laneWidth = LaneWidthFor(size);
         Ir::Value left = EmitReadVector(function, block, address, rn, vectorType);
@@ -2403,7 +2439,7 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         compare.operands[1] = right;
         compare.operandCount = 2;
         compare.laneWidth = laneWidth;
-        compare.laneCount = (uint8_t)((wide ? 16 : 8) / Ir::LaneSizeInBytes(laneWidth));
+        compare.laneCount = CompareLaneCount(scalarForm, wide, laneWidth);
         compare.immediate = unsignedForm ? 0u : 0x20u;
         compare.result = Ir::MakeValue(AllocateValue(function), vectorType);
 
@@ -2411,7 +2447,8 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         return Arm64Decoder::Result::Ok;
     }
 
-    if ((encoding & 0x9f20f400u) == 0x0e203400u || (encoding & 0xbf20fc00u) == 0x2e208c00u)
+    if ((encoding & 0x9f20f400u) == 0x0e203400u || (encoding & 0xbf20fc00u) == 0x2e208c00u ||
+        (encoding & 0xdf20f400u) == 0x5e203400u)
     {
         uint32_t opcode = (encoding >> 11) & 0x1f;
         uint32_t size = (encoding >> 22) & 0x3;
@@ -2423,7 +2460,15 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         else if (opcode == 0x07) mode = 1u | (unsignedForm ? 0x10u : 0u);
         else return Arm64Decoder::Result::Unimplemented;
 
-        if (size == 3 && !wide) return Arm64Decoder::Result::Unallocated;
+        if (size == 3 && !wide)
+        {
+            return Arm64Decoder::Result::Unallocated;
+        }
+
+        if (scalarForm && size != 3)
+        {
+            return Arm64Decoder::Result::Unallocated;
+        }
 
         Ir::LaneWidth laneWidth = LaneWidthFor(size);
         Ir::Value left = EmitReadVector(function, block, address, rn, vectorType);
@@ -2434,7 +2479,7 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         compare.operands[1] = right;
         compare.operandCount = 2;
         compare.laneWidth = laneWidth;
-        compare.laneCount = (uint8_t)((wide ? 16 : 8) / Ir::LaneSizeInBytes(laneWidth));
+        compare.laneCount = CompareLaneCount(scalarForm, wide, laneWidth);
         compare.immediate = mode;
         compare.result = Ir::MakeValue(AllocateValue(function), vectorType);
 
@@ -3052,8 +3097,8 @@ static Arm64Decoder::Result DecodeFloatingPoint(Ir::Function& function, Ir::Bloc
 
         if (singleSource == 0)
         {
-            Ir::Value value = EmitReadVector(function, block, address, rn, floatType);
-            EmitWriteVector(block, address, rd, value, floatType);
+            Ir::Value value = EmitReadVector(function, block, address, rn, bitType);
+            EmitWriteVector(block, address, rd, value, bitType);
             return Arm64Decoder::Result::Ok;
         }
 
@@ -4383,7 +4428,8 @@ static Arm64Decoder::Result DecodeLoadStore(Ir::Function& function, Ir::Block& b
     return Arm64Decoder::Result::Unimplemented;
 }
 
-static Arm64Decoder::Result DecodeException(Ir::Function& function, Ir::Block& block, uint32_t encoding, GuestState::GuestAddress address)
+static Arm64Decoder::Result DecodeException(const Arm64Decoder::Context& context, Ir::Function& function, Ir::Block& block, uint32_t encoding,
+                                            GuestState::GuestAddress address)
 {
     (void)function;
 
@@ -4398,6 +4444,14 @@ static Arm64Decoder::Result DecodeException(Ir::Function& function, Ir::Block& b
     {
         Ir::Instruction& call = Append(block, Ir::Opcode::Syscall, address, Ir::ValueType::Int64);
         call.immediate = immediate;
+        return Arm64Decoder::Result::Ok;
+    }
+
+    if (opc == 0 && ll == 2 && context.hostCallBase != 0)
+    {
+        Ir::Instruction& call = Append(block, Ir::Opcode::HostCall, address, Ir::ValueType::Int64);
+        call.immediate = context.hostCallBase + (uint64_t)immediate * Arm64Decoder::HOST_STUB_STRIDE_BYTES;
+        block.endsWithIndirectBranch = true;
         return Arm64Decoder::Result::Ok;
     }
 
@@ -4431,12 +4485,30 @@ Arm64Decoder::Result Arm64Decoder::DecodeInstruction(Context& context, uint32_t 
         return Result::Unallocated;
     }
 
-    if ((encoding & 0xFF000000u) == 0xD4000000u) result = DecodeException(function, block, encoding, address);
-    else if ((op0 & 0xe) == 0x8) result = DecodeDataProcessingImmediate(function, block, encoding, address);
-    else if ((op0 & 0xe) == 0xa) result = DecodeBranch(function, block, encoding, address);
-    else if ((op0 & 0x5) == 0x4) result = DecodeLoadStore(function, block, encoding, address);
-    else if ((op0 & 0x7) == 0x7) result = DecodeFloatingPoint(function, block, encoding, address);
-    else if ((op0 & 0x5) == 0x5) result = DecodeDataProcessingRegister(function, block, encoding, address);
+    if ((encoding & 0xFF000000u) == 0xD4000000u)
+    {
+        result = DecodeException(context, function, block, encoding, address);
+    }
+    else if ((op0 & 0xe) == 0x8)
+    {
+        result = DecodeDataProcessingImmediate(function, block, encoding, address);
+    }
+    else if ((op0 & 0xe) == 0xa)
+    {
+        result = DecodeBranch(function, block, encoding, address);
+    }
+    else if ((op0 & 0x5) == 0x4)
+    {
+        result = DecodeLoadStore(function, block, encoding, address);
+    }
+    else if ((op0 & 0x7) == 0x7)
+    {
+        result = DecodeFloatingPoint(function, block, encoding, address);
+    }
+    else if ((op0 & 0x5) == 0x5)
+    {
+        result = DecodeDataProcessingRegister(function, block, encoding, address);
+    }
 
     if (result == Result::Unallocated) context.statistics.unallocatedEncountered += 1;
     if (result == Result::Unimplemented) context.statistics.unimplementedEncountered += 1;

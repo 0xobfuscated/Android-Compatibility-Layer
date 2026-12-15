@@ -500,6 +500,19 @@ WindowBridge::Result WindowBridge::SetFullscreen(Session& session, bool fullscre
     return WaylandClient::SetFullscreen(session.surface, fullscreen) == WaylandClient::Result::Ok ? Result::Ok : Result::NoCompositor;
 }
 
+bool WindowBridge::SetIcon(Session& session, const std::string& pixels)
+{
+    if (!session.open)
+    {
+        return false;
+    }
+    if (session.isHosted)
+    {
+        return HostedWindow::SetIcon(session.hosted, pixels);
+    }
+    return WaylandClient::SetIcon(session.connection, session.surface, pixels, ControlChannel::ICON_SIZE) == WaylandClient::Result::Ok;
+}
+
 bool WindowBridge::ConsumeFrame(Session& session)
 {
     if (!session.frameArrived) return false;

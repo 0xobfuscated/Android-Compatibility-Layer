@@ -544,6 +544,22 @@ static void SetClipboard(HostState& state, bool hasText, const int* descriptors,
     }
 }
 
+static void SetIcon(HostState& state, const int* descriptors, uint32_t descriptorCount)
+{
+    if (!state.windowOpen || descriptorCount == 0)
+    {
+        return;
+    }
+
+    std::string pixels;
+    if (!ControlChannel::ReadAll(descriptors[0], pixels, ControlChannel::ICON_BYTES, ControlChannel::CLIPBOARD_TIMEOUT_MILLIS))
+    {
+        return;
+    }
+
+    WaylandClient::SetIcon(state.connection, state.surface, pixels, ControlChannel::ICON_SIZE);
+}
+
 static void ReadClipboard(HostState& state, const int* descriptors, uint32_t descriptorCount)
 {
     std::string text;
@@ -604,6 +620,10 @@ static void HandleMessage(HostState& state, const ControlChannel::Message& messa
 
         case ControlChannel::MessageKind::ReadClipboard:
             ReadClipboard(state, descriptors, descriptorCount);
+            break;
+
+        case ControlChannel::MessageKind::SetIcon:
+            SetIcon(state, descriptors, descriptorCount);
             break;
 
         default:

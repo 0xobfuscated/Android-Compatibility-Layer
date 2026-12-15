@@ -23,6 +23,7 @@ struct wl_keyboard;
 struct wl_touch;
 struct xdg_surface;
 struct xdg_toplevel;
+struct xdg_toplevel_icon_manager_v1;
 struct xdg_wm_base;
 struct wp_presentation;
 struct zxdg_decoration_manager_v1;
@@ -163,6 +164,7 @@ namespace WaylandClient
         xdg_wm_base* shell = nullptr;
         wp_presentation* presentation = nullptr;
         zxdg_decoration_manager_v1* decorations = nullptr;
+        xdg_toplevel_icon_manager_v1* icons = nullptr;
         zwp_linux_dmabuf_v1* dmabuf = nullptr;
         wp_viewporter* viewporter = nullptr;
         void* dmabufFeedback = nullptr;
@@ -230,6 +232,7 @@ namespace WaylandClient
     Result HideSurface(Connection& connection, Surface& surface);
     void DestroySurface(Surface& surface);
     Result SetTitle(Surface& surface, const char* title);
+    Result SetIcon(Connection& connection, Surface& surface, const std::string& pixels, uint32_t size);
 
     wl_buffer* ImportSharedBuffer(Connection& connection, int fileDescriptor, uint32_t width, uint32_t height, uint32_t stride,
                                   uint32_t format, ReleaseCallback callback, void* context);

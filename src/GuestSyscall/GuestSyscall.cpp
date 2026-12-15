@@ -27,6 +27,15 @@ static bool TracingRequested()
     return wanted;
 }
 
+static GuestSyscall::MemoryProtector memoryProtector = nullptr;
+static void* memoryProtectorContext = nullptr;
+
+void GuestSyscall::SetMemoryProtector(MemoryProtector protector, void* context)
+{
+    memoryProtector = protector;
+    memoryProtectorContext = context;
+}
+
 static uint64_t ErrnoResult(long returned)
 {
     if (returned >= 0) return (uint64_t)returned;
@@ -248,6 +257,19 @@ static GuestSyscall::Result SetAffinitySyscall(GuestState::Registers& registers,
     return GuestSyscall::Result::Ok;
 }
 
+static GuestSyscall::Result ProtectMemorySyscall(GuestState::Registers& registers)
+{
+    if (!memoryProtector)
+    {
+        registers.general[0] = 0;
+        return GuestSyscall::Result::Ok;
+    }
+
+    int changed = memoryProtector(memoryProtectorContext, registers.general[0], registers.general[1], (int32_t)registers.general[2]);
+    registers.general[0] = ErrnoResult(changed);
+    return GuestSyscall::Result::Ok;
+}
+
 GuestSyscall::Result GuestSyscall::Dispatch(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory, Statistics& statistics)
 {
     if (!memory.Read || !memory.Write) return Result::GuestMemoryFault;
@@ -279,7 +301,7 @@ GuestSyscall::Result GuestSyscall::Dispatch(GuestState::Registers& registers, co
         case SYSCALL_GET_TIME_OF_DAY: return GetTimeOfDaySyscall(registers, memory);
         case SYSCALL_FUTEX: return FutexSyscall(registers, memory);
         case SYSCALL_GET_RANDOM: return GetRandomSyscall(registers, memory);
-        case SYSCALL_PROTECT_MEMORY: registers.general[0] = 0; return Result::Ok;
+        case SYSCALL_PROTECT_MEMORY: return ProtectMemorySyscall(registers);
         case SYSCALL_SCHED_GET_AFFINITY: return AffinitySyscall(registers, memory);
         case SYSCALL_SCHED_SET_AFFINITY: return SetAffinitySyscall(registers, memory);
         case SYSCALL_TRUNCATE_DESCRIPTOR:

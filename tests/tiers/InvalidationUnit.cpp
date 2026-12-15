@@ -7,6 +7,7 @@
 #include "GuestRuntime/GuestRuntime.hpp"
 #include "GuestLibc/HostBridge.hpp"
 #include "Interpreter/Interpreter.hpp"
+#include "LlvmBackend/LlvmBackend.hpp"
 
 static constexpr uint32_t MOVZ_X0_ONE = 0xD2800020u;
 static constexpr uint32_t MOVZ_X0_TWO = 0xD2800040u;
@@ -26,6 +27,9 @@ static constexpr uint32_t DSB_ISH = 0xD5033B9Fu;
 static constexpr uint32_t ISB = 0xD5033FDFu;
 static constexpr uint32_t MRS_X0_CNTVCT = 0xD53BE040u;
 static constexpr uint32_t MRS_X0_CNTFRQ = 0xD53BE000u;
+static constexpr uint32_t CMP_X0_X0 = 0xEB00001Fu;
+static constexpr uint32_t ADCS_X0_ZERO_ZERO = 0xBA1F03E0u;
+static constexpr uint32_t CSET_X0_NOT_EQUAL = 0x9A9F07E0u;
 static constexpr uint64_t HOT_THRESHOLD = 4;
 static constexpr uint64_t LOOP_OFFSET = 0x100;
 static constexpr uint64_t SYSCALL_OFFSET = 0x200;
@@ -185,6 +189,12 @@ static int RunHotRegions()
     }
 
     const GuestState::MemoryAccessor& memory = GuestRuntime::Memory(instance);
+
+    uint64_t carried = 0;
+    uint32_t carry[4] = {CMP_X0_X0, ADCS_X0_ZERO_ZERO, CSET_X0_NOT_EQUAL, RET_X30};
+    memory.Write(memory.context, code, carry, sizeof(carry));
+    Check(CallAt(instance, code, carried) && carried == 1, "adcs counts the incoming carry in its flags");
+    GuestRuntime::InvalidateBlocks(instance, code, sizeof(carry));
 
     uint32_t straight[2] = {MOVZ_X0_ONE, RET_X30};
     memory.Write(memory.context, code, straight, sizeof(straight));
@@ -372,9 +382,65 @@ static void RunTranslatedInvalidation()
     GuestRuntime::Destroy(instance);
 }
 
+static void TranslatedReturningSeven(GuestState::Registers* registers, LlvmBackend::RuntimeContext*, Interpreter::ExitStatus* status, uint32_t)
+{
+    registers->general[0] = 7;
+    status->reason = Interpreter::ExitReason::Returned;
+    status->targetAddress = (GuestState::GuestAddress)registers->general[30];
+    status->hasTargetAddress = true;
+}
+
+static void RunTranslatedPatchCycle()
+{
+    printf("--- translated code across a writable window ---\n");
+
+    GuestRuntime::Instance instance;
+    GuestState::GuestAddress code{};
+    if (GuestRuntime::Create(GuestRuntime::Configuration(), instance) != GuestRuntime::Result::Ok ||
+        GuestRuntime::Reserve(instance, 0x8000, 0x4000, code) != GuestRuntime::Result::Ok ||
+        GuestRuntime::Commit(instance, code, 0x4000, true, true, false) != GuestRuntime::Result::Ok)
+    {
+        Check(false, "the guest runtime starts with a code page");
+        return;
+    }
+
+    GuestState::GuestAddress patched = (GuestState::GuestAddress)((uint64_t)code + 0x100);
+    GuestState::GuestAddress last = (GuestState::GuestAddress)((uint64_t)code + 0x3f00);
+    uint32_t original[2] = {MOVZ_X0_ONE, RET_X30};
+    for (GuestState::GuestAddress at : {code, patched, last})
+    {
+        memcpy((void*)(uintptr_t)(uint64_t)at, original, sizeof(original));
+    }
+
+    GuestRuntime::Protect(instance, code, 0x4000, true, false, true);
+
+    void* entry = (void*)&TranslatedReturningSeven;
+    GuestRuntime::RegisterTranslatedBlock(instance, code, entry, 0, (uint64_t)code, (uint64_t)code + 8);
+    GuestRuntime::RegisterTranslatedBlock(instance, patched, entry, 0, (uint64_t)patched, (uint64_t)patched + 8);
+    GuestRuntime::RegisterTranslatedBlock(instance, last, entry, 0, (uint64_t)last, (uint64_t)last + 0x200);
+
+    uint64_t returned = 0;
+    Check(CallAt(instance, code, returned) && returned == 7 && CallAt(instance, patched, returned) && returned == 7,
+          "translated code runs before the patch");
+
+    GuestRuntime::Protect(instance, code, 0x4000, true, true, true);
+    Check(CallAt(instance, code, returned) && returned == 1, "while its page is writable the guest bytes run, not the translation");
+
+    uint32_t replacement = MOVZ_X0_TWO;
+    memcpy((void*)(uintptr_t)(uint64_t)patched, &replacement, sizeof(replacement));
+    GuestRuntime::Protect(instance, code, 0x4000, true, false, true);
+
+    Check(CallAt(instance, code, returned) && returned == 7, "untouched code gets its translation back when the page is read-only again");
+    Check(CallAt(instance, patched, returned) && returned == 2, "patched code does not");
+    Check(CallAt(instance, last, returned) && returned == 1, "a range that runs past the mapped pages is dropped, not read");
+
+    GuestRuntime::Destroy(instance);
+}
+
 int main()
 {
     RunTranslatedInvalidation();
+    RunTranslatedPatchCycle();
     RunTier(false);
     RunTier(true);
     RunHotRegions();

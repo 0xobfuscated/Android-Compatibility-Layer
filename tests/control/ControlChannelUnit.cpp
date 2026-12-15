@@ -240,6 +240,45 @@ static void CheckText()
     Check(ControlChannel::CopyText(destination, sizeof(destination), nullptr) && destination[0] == '\0', "a null source is an empty string");
 }
 
+static void CheckIcon()
+{
+    ControlChannel::Endpoint app{};
+    int hostDescriptor = ControlChannel::INVALID_FILE_DESCRIPTOR;
+    ControlChannel::CreatePair(app, hostDescriptor);
+
+    ControlChannel::Endpoint host{};
+    ControlChannel::Adopt(hostDescriptor, host);
+
+    int pipeDescriptors[2];
+    Check(pipe2(pipeDescriptors, O_CLOEXEC) == 0, "an icon pipe opens");
+
+    ControlChannel::Message sent{};
+    ControlChannel::Prepare(sent, ControlChannel::MessageKind::SetIcon);
+    Check(ControlChannel::SendWithDescriptors(app, sent, &pipeDescriptors[0], 1) == ControlChannel::Result::Ok, "the app sends its icon");
+    close(pipeDescriptors[0]);
+
+    ControlChannel::Message received{};
+    int carried[ControlChannel::MAX_DESCRIPTORS];
+    uint32_t carriedCount = ControlChannel::MAX_DESCRIPTORS;
+    Check(ControlChannel::ReceiveWithDescriptors(host, received, carried, carriedCount, 1000) == ControlChannel::Result::Ok, "the host gets the icon");
+    Check(received.kind == ControlChannel::MessageKind::SetIcon && carriedCount == 1, "the icon carries its pipe");
+
+    std::string pixels(ControlChannel::ICON_BYTES, 'x');
+    std::thread writer([&] {
+        Check(ControlChannel::WriteAll(pipeDescriptors[1], pixels.data(), pixels.size(), 1000), "the app writes every pixel");
+        close(pipeDescriptors[1]);
+    });
+
+    std::string arrived;
+    Check(ControlChannel::ReadAll(carried[0], arrived, ControlChannel::ICON_BYTES, 1000), "a full icon is within the limit");
+    writer.join();
+    close(carried[0]);
+    Check(arrived == pixels, "the pixels arrive whole");
+
+    ControlChannel::Close(app);
+    ControlChannel::Close(host);
+}
+
 static void CheckClipboardPipes()
 {
     ControlChannel::Endpoint app{};
@@ -302,6 +341,7 @@ int main()
     CheckTimeoutAndClose();
     CheckText();
     CheckClipboardPipes();
+    CheckIcon();
 
     printf("%s: %d failure(s)\n", failures == 0 ? "control channel" : "control channel FAILED", failures);
 

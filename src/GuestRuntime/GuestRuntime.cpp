@@ -8,10 +8,12 @@
 #include "Ir/Ir.hpp"
 #include "Platform/Platform.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
 #include <dlfcn.h>
+#include <elf.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -29,6 +31,8 @@
 #include "Settings/Settings.hpp"
 
 static constexpr uint32_t BRK_ENCODING = 0xD4200000u;
+static_assert(Arm64Decoder::HOST_STUB_STRIDE_BYTES == AbiBridge::STUB_STRIDE_BYTES, "a host call names its stub by index");
+
 static constexpr uint64_t HOST_ADDRESS_FLOOR = 0x10000;
 static constexpr int GUEST_BACKTRACE_FRAMES = 14;
 static constexpr uint64_t GUEST_FAULT_SCAN_BYTES = 4096;
@@ -327,6 +331,13 @@ struct RecompiledRegion
     std::vector<uint64_t> blockAddresses;
 };
 
+struct SetAsideCode
+{
+    uint64_t start = 0;
+    std::vector<uint8_t> bytes;
+    std::vector<std::pair<uint64_t, TranslatedBlock>> blocks;
+};
+
 struct GuestRuntimeState
 {
     GuestRuntime::Configuration configuration;
@@ -354,6 +365,8 @@ struct GuestRuntimeState
     std::deque<std::string> missingSymbolNames;
 
     std::unordered_map<uint64_t, Ir::Function> blocks;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> blocksByPage;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> translatedByPage;
     std::unordered_map<uint64_t, NativeEntry> nativeEntries;
     std::unordered_map<uint64_t, RecompiledRegion> recompiledRegions;
     std::unordered_map<uint64_t, uint64_t> blockHits;
@@ -371,6 +384,8 @@ struct GuestRuntimeState
     std::unordered_map<uint64_t, TranslatedBlock> translatedBlocks;
     std::atomic<bool> hasTranslatedBlocks{false};
     std::mutex translatedMutex;
+    std::vector<SetAsideCode> setAside;
+    std::mutex setAsideMutex;
     std::deque<Ir::Function> retired;
     uint64_t invalidationEpoch = 0;
     uint64_t identity = 0;
@@ -477,6 +492,9 @@ static bool PagesTouch(const GuestRuntimeState* state, uint64_t address, uint64_
 }
 
 static uint64_t InvalidateRange(GuestRuntimeState* state, uint64_t start, uint64_t end);
+static void SetAsideTranslations(GuestRuntimeState* state, uint64_t start, uint64_t end);
+static void RestoreTranslations(GuestRuntimeState* state, uint64_t start, uint64_t end);
+static bool IsUnpatchedStub(GuestRuntimeState* state, uint64_t address);
 static std::string DescribeGuestAddress(GuestRuntimeState* state, uint64_t address);
 
 static bool MemoryRead(void* context, GuestState::GuestAddress address, void* destination, uint64_t length)
@@ -604,6 +622,11 @@ static GuestRuntime::Result ProtectIn(GuestRuntimeState* state, uint64_t address
 
     bool leavesExecutable = false;
 
+    if (writable && PagesTouch(state, start, end - start, PAGE_EXECUTABLE))
+    {
+        SetAsideTranslations(state, start, end);
+    }
+
     {
         std::lock_guard<std::mutex> guard(state->arenaMutex);
 
@@ -629,6 +652,11 @@ static GuestRuntime::Result ProtectIn(GuestRuntimeState* state, uint64_t address
     {
         Bump(state->statistics.codeWritesObserved);
         InvalidateRange(state, start, end);
+    }
+
+    if (executable && !writable)
+    {
+        RestoreTranslations(state, start, end);
     }
 
     return GuestRuntime::Result::Ok;
@@ -860,6 +888,16 @@ static bool IsProxyLibraryCallback(void* context, const char* soname)
     return AbiBridge::IsProxyLibrary(state->registry, soname);
 }
 
+static uint64_t FirstBlockEnd(const Ir::Function& function)
+{
+    if (function.blocks.empty())
+    {
+        return (uint64_t)function.entryAddress + Arm64Decoder::INSTRUCTION_SIZE_BYTES;
+    }
+
+    return (uint64_t)function.blocks.front().guestEndAddress;
+}
+
 static const Ir::Block* BlockAt(GuestRuntimeState* state, uint64_t address, GuestRuntime::Result& failure)
 {
     std::lock_guard<std::mutex> guard(state->blockMutex);
@@ -870,45 +908,34 @@ static const Ir::Block* BlockAt(GuestRuntimeState* state, uint64_t address, Gues
     Ir::Function function;
     function.entryAddress = (GuestState::GuestAddress)address;
 
-    if (AbiBridge::IsGuestStub(state->registry, (GuestState::GuestAddress)address))
+    Ir::Block block;
+    Arm64Decoder::Result decoded = Arm64Decoder::DecodeBlock(state->decoder, (GuestState::GuestAddress)address, function, block);
+
+    if (decoded == Arm64Decoder::Result::BlockTooLong && !block.instructions.empty())
     {
-        Ir::Block stub;
-        stub.guestAddress = (GuestState::GuestAddress)address;
-        stub.guestEndAddress = (GuestState::GuestAddress)address;
-        stub.endsWithIndirectBranch = true;
-
-        Ir::Instruction call;
-        call.opcode = Ir::Opcode::HostCall;
-        call.guestAddress = (GuestState::GuestAddress)address;
-        call.immediate = address;
-        stub.instructions.push_back(call);
-
-        function.endAddress = (GuestState::GuestAddress)address;
-        function.blocks.push_back(std::move(stub));
+        decoded = Arm64Decoder::Result::Ok;
     }
-    else
+
+    if (decoded != Arm64Decoder::Result::Ok)
     {
-        Ir::Block block;
-        Arm64Decoder::Result decoded = Arm64Decoder::DecodeBlock(state->decoder, (GuestState::GuestAddress)address, function, block);
-
-        if (decoded == Arm64Decoder::Result::BlockTooLong && !block.instructions.empty()) decoded = Arm64Decoder::Result::Ok;
-
-        if (decoded != Arm64Decoder::Result::Ok)
+        uint64_t failingAddress = address;
+        if (!block.instructions.empty())
         {
-            uint64_t failingAddress = block.instructions.empty() ? address : (uint64_t)block.guestEndAddress;
-            uint32_t encoding = 0;
-            state->memory.Read(state->memory.context, (GuestState::GuestAddress)failingAddress, &encoding, sizeof(encoding));
-
-            fprintf(stderr, "[guestruntime] decode failed in the block at %016llx: %s at %016llx (encoding %08x)\n",
-                    (unsigned long long)address, Arm64Decoder::ResultName(decoded), (unsigned long long)failingAddress, encoding);
-
-            failure = GuestRuntime::Result::DecodeFailed;
-            return nullptr;
+            failingAddress = (uint64_t)block.guestEndAddress;
         }
 
-        function.endAddress = block.guestEndAddress;
-        function.blocks.push_back(std::move(block));
+        uint32_t encoding = 0;
+        state->memory.Read(state->memory.context, (GuestState::GuestAddress)failingAddress, &encoding, sizeof(encoding));
+
+        fprintf(stderr, "[guestruntime] decode failed in the block at %016llx: %s at %016llx (encoding %08x)\n",
+                (unsigned long long)address, Arm64Decoder::ResultName(decoded), (unsigned long long)failingAddress, encoding);
+
+        failure = GuestRuntime::Result::DecodeFailed;
+        return nullptr;
     }
+
+    function.endAddress = block.guestEndAddress;
+    function.blocks.push_back(std::move(block));
 
     if (!Ir::Verify(function))
     {
@@ -928,9 +955,33 @@ static const Ir::Block* BlockAt(GuestRuntimeState* state, uint64_t address, Gues
     }
 
     Bump(state->statistics.blocksDecoded);
+    uint64_t blockEnd = std::max(FirstBlockEnd(function), address + 1);
+    for (uint64_t page = address / state->pageBytes; page <= (blockEnd - 1) / state->pageBytes; ++page)
+    {
+        state->blocksByPage[page].push_back(address);
+    }
+
     auto inserted = state->blocks.emplace(address, std::move(function));
 
     return &inserted.first->second.blocks.front();
+}
+
+static bool IsUnpatchedStub(GuestRuntimeState* state, uint64_t address)
+{
+    if (!AbiBridge::IsGuestStub(state->registry, (GuestState::GuestAddress)address))
+    {
+        return false;
+    }
+
+    uint64_t offset = address - state->stubBase;
+    if (offset % Arm64Decoder::HOST_STUB_STRIDE_BYTES != 0)
+    {
+        return false;
+    }
+
+    uint32_t word = 0;
+    memcpy(&word, HostAddress(state, address), sizeof(word));
+    return word == Arm64Decoder::HostCallEncoding((uint32_t)(offset / Arm64Decoder::HOST_STUB_STRIDE_BYTES));
 }
 
 static uint64_t ExecutableRunEnd(GuestRuntimeState* state, uint64_t address, uint64_t limit)
@@ -964,6 +1015,7 @@ static bool DecodeRegion(GuestRuntimeState* state, uint64_t address, Ir::Functio
     Arm64Decoder::Context decoder;
     decoder.memory = state->memory;
     decoder.trapOnUndecodable = true;
+    decoder.hostCallBase = state->stubBase;
 
     if (Arm64Decoder::DecodeFunction(decoder, (GuestState::GuestAddress)address, (GuestState::GuestAddress)end, region) !=
         Arm64Decoder::Result::Ok)
@@ -1270,6 +1322,7 @@ struct DispatchSlot
     uint64_t address = 0;
     uint64_t epoch = 0;
     const Ir::Block* block = nullptr;
+    TranslatedBlock translated;
     NativeEntry native;
     uint64_t reportedHits = 0;
     uint64_t pendingHits = 0;
@@ -1943,7 +1996,7 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
     {
         if (cursor == GuestRuntime::SENTINEL_RETURN_ADDRESS) return GuestRuntime::Result::Ok;
 
-        if (AbiBridge::IsGuestStub(state->registry, (GuestState::GuestAddress)cursor))
+        if (IsUnpatchedStub(state, cursor))
         {
             Bump(state->statistics.hostCalls);
 
@@ -1992,7 +2045,15 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
         Interpreter::ExitStatus status;
         TranslatedBlock translated;
 
-        if (state->hasTranslatedBlocks.load(std::memory_order_acquire))
+        const uint64_t epoch = CurrentEpoch(state);
+        DispatchSlot& slot = DispatchSlotFor(cursor);
+        const bool cached = slot.identity == state->identity && slot.address == cursor && slot.epoch == epoch;
+
+        if (cached)
+        {
+            translated = slot.translated;
+        }
+        else if (state->hasTranslatedBlocks.load(std::memory_order_acquire))
         {
             std::lock_guard<std::mutex> guard(state->translatedMutex);
             auto found = state->translatedBlocks.find(cursor);
@@ -2003,6 +2064,15 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
 
         if (translated.hostEntry)
         {
+            if (!cached)
+            {
+                slot = DispatchSlot{};
+                slot.identity = state->identity;
+                slot.address = cursor;
+                slot.epoch = epoch;
+                slot.translated = translated;
+            }
+
             LlvmBackend::RuntimeContext runtime;
             runtime.memory = state->memory;
             AttachBlockTrace(runtime);
@@ -2025,11 +2095,9 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
                 return GuestRuntime::Result::GuestFaulted;
             }
 
-            const uint64_t epoch = CurrentEpoch(state);
-            DispatchSlot& slot = DispatchSlotFor(cursor);
             NativeEntry native;
 
-            if (slot.identity == state->identity && slot.address == cursor && slot.epoch == epoch)
+            if (cached)
             {
                 block = slot.block;
                 native = slot.native;
@@ -2071,6 +2139,7 @@ static GuestRuntime::Result CallGuestIn(GuestRuntimeState* state, GuestState::Gu
                 slot.address = cursor;
                 slot.epoch = epoch;
                 slot.block = block;
+                slot.translated = TranslatedBlock{};
                 slot.native = native;
                 slot.reportedHits = 1;
                 slot.pendingHits = 0;
@@ -2262,6 +2331,33 @@ static void MapSentinelReturnPage(uint64_t pageBytes)
     });
 }
 
+static void WriteStubHeader(GuestRuntimeState* state)
+{
+    Elf64_Ehdr header = {};
+    memcpy(header.e_ident, ELFMAG, SELFMAG);
+    header.e_ident[EI_CLASS] = ELFCLASS64;
+    header.e_ident[EI_DATA] = ELFDATA2LSB;
+    header.e_ident[EI_VERSION] = EV_CURRENT;
+    header.e_type = ET_DYN;
+    header.e_machine = EM_AARCH64;
+    header.e_version = EV_CURRENT;
+    header.e_phoff = sizeof(Elf64_Ehdr);
+    header.e_ehsize = sizeof(Elf64_Ehdr);
+    header.e_phentsize = sizeof(Elf64_Phdr);
+    header.e_phnum = 1;
+
+    Elf64_Phdr program = {};
+    program.p_type = PT_LOAD;
+    program.p_flags = PF_R | PF_X;
+    program.p_filesz = state->stubLength;
+    program.p_memsz = state->stubLength;
+    program.p_align = GuestRuntime::STUB_HEADER_BYTES;
+
+    memset(HostAddress(state, state->stubBase), 0, GuestRuntime::STUB_HEADER_BYTES);
+    memcpy(HostAddress(state, state->stubBase), &header, sizeof(header));
+    memcpy(HostAddress(state, state->stubBase + header.e_phoff), &program, sizeof(program));
+}
+
 GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, Instance& instance)
 {
     GuestRuntimeState* state = new GuestRuntimeState();
@@ -2332,15 +2428,30 @@ GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, In
 
     state->stubBase = (uint64_t)stubBase;
     state->stubLength = configuration.stubRegionLength;
+    if (state->stubLength <= STUB_HEADER_BYTES || state->stubLength / Arm64Decoder::HOST_STUB_STRIDE_BYTES > 0x10000)
+    {
+        Destroy(instance);
+        return Result::ArenaUnavailable;
+    }
+    state->decoder.hostCallBase = state->stubBase;
 
     for (uint64_t offset = 0; offset + sizeof(BRK_ENCODING) <= state->stubLength; offset += sizeof(BRK_ENCODING))
-        memcpy(HostAddress(state, state->stubBase + offset), &BRK_ENCODING, sizeof(BRK_ENCODING));
+    {
+        uint32_t word = BRK_ENCODING;
+        if (offset % Arm64Decoder::HOST_STUB_STRIDE_BYTES == 0)
+        {
+            word = Arm64Decoder::HostCallEncoding((uint32_t)(offset / Arm64Decoder::HOST_STUB_STRIDE_BYTES));
+        }
 
-    ProtectIn(state, state->stubBase, state->stubLength, true, false, false);
+        memcpy(HostAddress(state, state->stubBase + offset), &word, sizeof(word));
+    }
+
+    WriteStubHeader(state);
+    ProtectIn(state, state->stubBase, state->stubLength, true, false, true);
 
     AbiBridge::RegistryConfiguration registryConfiguration;
-    registryConfiguration.stubRegionBase = stubBase;
-    registryConfiguration.stubRegionLength = configuration.stubRegionLength;
+    registryConfiguration.stubRegionBase = (GuestState::GuestAddress)(state->stubBase + STUB_HEADER_BYTES);
+    registryConfiguration.stubRegionLength = state->stubLength - STUB_HEADER_BYTES;
 
     if (AbiBridge::CreateRegistry(registryConfiguration, state->registry) != AbiBridge::Result::Ok)
     {
@@ -2560,6 +2671,22 @@ GuestRuntime::Result GuestRuntime::RegisterDataObject(Instance& instance, const 
     return Result::Ok;
 }
 
+static void AddTranslatedBlock(GuestRuntimeState* state, uint64_t blockAddress, const TranslatedBlock& translated)
+{
+    std::lock_guard<std::mutex> blockGuard(state->blockMutex);
+    std::lock_guard<std::mutex> guard(state->translatedMutex);
+    state->codeLowAddress = std::min(state->codeLowAddress, translated.rangeStart);
+    state->codeHighAddress = std::max(state->codeHighAddress, translated.rangeEnd);
+    for (uint64_t page = translated.rangeStart / state->pageBytes; page <= (translated.rangeEnd - 1) / state->pageBytes; ++page)
+    {
+        state->codePages.insert(page);
+        state->translatedByPage[page].push_back(blockAddress);
+    }
+    state->translatedBlocks[blockAddress] = translated;
+    std::atomic_ref<uint64_t>(state->invalidationEpoch).fetch_add(1, std::memory_order_acq_rel);
+    state->hasTranslatedBlocks.store(true, std::memory_order_release);
+}
+
 GuestRuntime::Result GuestRuntime::RegisterTranslatedBlock(Instance& instance, GuestState::GuestAddress blockAddress, void* hostEntry,
                                                            uint32_t entryBlock, uint64_t rangeStart, uint64_t rangeEnd)
 {
@@ -2586,16 +2713,7 @@ GuestRuntime::Result GuestRuntime::RegisterTranslatedBlock(Instance& instance, G
         return Result::DecodeFailed;
     }
 
-    std::lock_guard<std::mutex> blockGuard(state->blockMutex);
-    std::lock_guard<std::mutex> guard(state->translatedMutex);
-    state->codeLowAddress = std::min(state->codeLowAddress, translated.rangeStart);
-    state->codeHighAddress = std::max(state->codeHighAddress, translated.rangeEnd);
-    for (uint64_t page = translated.rangeStart / state->pageBytes; page <= (translated.rangeEnd - 1) / state->pageBytes; ++page)
-    {
-        state->codePages.insert(page);
-    }
-    state->translatedBlocks[(uint64_t)blockAddress] = translated;
-    state->hasTranslatedBlocks.store(true, std::memory_order_release);
+    AddTranslatedBlock(state, (uint64_t)blockAddress, translated);
 
     return Result::Ok;
 }
@@ -2660,6 +2778,14 @@ void GuestRuntime::DescribeModules(Instance& instance, std::vector<Module>& modu
 
         modules.push_back(described);
     }
+
+    Module libc;
+    libc.path = LIBC_PATH;
+    libc.loadBias = state->stubBase;
+    libc.programHeaderAddress = state->stubBase + sizeof(Elf64_Ehdr);
+    libc.programHeaderCount = 1;
+    libc.loadEventCount = loaded;
+    modules.push_back(libc);
 }
 
 GuestRuntime::Result GuestRuntime::DescribeAddress(Instance& instance, uint64_t address, Description& description)
@@ -2899,6 +3025,71 @@ GuestRuntime::Result GuestRuntime::JoinThread(Instance& instance, uint64_t handl
     return record->faulted ? Result::GuestFaulted : Result::Ok;
 }
 
+template <typename Map>
+static std::vector<uint64_t> CandidatesOnPages(const std::unordered_map<uint64_t, std::vector<uint64_t>>& byPage, uint64_t firstPage,
+                                               uint64_t endPage, const Map& blocks)
+{
+    std::vector<uint64_t> candidates;
+
+    if (endPage - firstPage > blocks.size())
+    {
+        candidates.reserve(blocks.size());
+        for (const auto& entry : blocks)
+        {
+            candidates.push_back(entry.first);
+        }
+
+        return candidates;
+    }
+
+    for (uint64_t page = firstPage; page < endPage; ++page)
+    {
+        auto listed = byPage.find(page);
+        if (listed != byPage.end())
+        {
+            candidates.insert(candidates.end(), listed->second.begin(), listed->second.end());
+        }
+    }
+
+    return candidates;
+}
+
+template <typename Map>
+static void PrunePages(std::unordered_map<uint64_t, std::vector<uint64_t>>& byPage, uint64_t firstPage, uint64_t endPage, const Map& blocks)
+{
+    auto prune = [&](std::unordered_map<uint64_t, std::vector<uint64_t>>::iterator listed) {
+        std::erase_if(listed->second, [&](uint64_t key) {
+            return !blocks.contains(key);
+        });
+
+        if (listed->second.empty())
+        {
+            return byPage.erase(listed);
+        }
+
+        return std::next(listed);
+    };
+
+    if (endPage - firstPage > byPage.size())
+    {
+        for (auto listed = byPage.begin(); listed != byPage.end();)
+        {
+            listed = prune(listed);
+        }
+
+        return;
+    }
+
+    for (uint64_t page = firstPage; page < endPage; ++page)
+    {
+        auto listed = byPage.find(page);
+        if (listed != byPage.end())
+        {
+            prune(listed);
+        }
+    }
+}
+
 static uint64_t InvalidateRange(GuestRuntimeState* state, uint64_t start, uint64_t end)
 {
     std::lock_guard<std::mutex> guard(state->blockMutex);
@@ -2920,44 +3111,58 @@ static uint64_t InvalidateRange(GuestRuntimeState* state, uint64_t start, uint64
         return dropped;
     }
 
-    std::atomic_ref<uint64_t>(state->invalidationEpoch).fetch_add(1, std::memory_order_acq_rel);
     Bump(state->statistics.codeInvalidations);
+
+    const uint64_t firstPage = start / state->pageBytes;
+    const uint64_t endPage = (end - 1) / state->pageBytes + 1;
 
     {
         std::lock_guard<std::mutex> translatedGuard(state->translatedMutex);
-        for (auto entry = state->translatedBlocks.begin(); entry != state->translatedBlocks.end();)
+        std::atomic_ref<uint64_t>(state->invalidationEpoch).fetch_add(1, std::memory_order_acq_rel);
+        std::vector<uint64_t> candidates = CandidatesOnPages(state->translatedByPage, firstPage, endPage, state->translatedBlocks);
+        for (uint64_t key : candidates)
         {
-            const auto& block = entry->second;
-            if (block.rangeEnd <= start || end <= block.rangeStart)
+            auto entry = state->translatedBlocks.find(key);
+            if (entry == state->translatedBlocks.end())
             {
-                ++entry;
+                continue;
             }
-            else
+
+            if (entry->second.rangeEnd <= start || end <= entry->second.rangeStart)
             {
-                entry = state->translatedBlocks.erase(entry);
-                ++dropped;
+                continue;
             }
+
+            state->translatedBlocks.erase(entry);
+            ++dropped;
         }
+        PrunePages(state->translatedByPage, firstPage, endPage, state->translatedBlocks);
     }
 
-    for (auto entry = state->blocks.begin(); entry != state->blocks.end();)
+    std::vector<uint64_t> candidates = CandidatesOnPages(state->blocksByPage, firstPage, endPage, state->blocks);
+    for (uint64_t key : candidates)
     {
+        auto entry = state->blocks.find(key);
+        if (entry == state->blocks.end())
+        {
+            continue;
+        }
+
         const Ir::Function& function = entry->second;
         uint64_t blockStart = (uint64_t)function.entryAddress;
-        uint64_t blockEnd = function.blocks.empty() ? blockStart + 4 : (uint64_t)function.blocks.front().guestEndAddress;
-
+        uint64_t blockEnd = FirstBlockEnd(function);
         if (blockEnd <= start || end <= blockStart)
         {
-            ++entry;
             continue;
         }
 
         state->blockHits.erase(entry->first);
         state->unrecompilable.erase(entry->first);
         state->retired.push_back(std::move(entry->second));
-        entry = state->blocks.erase(entry);
+        state->blocks.erase(entry);
         dropped += 1;
     }
+    PrunePages(state->blocksByPage, firstPage, endPage, state->blocks);
 
     for (auto region = state->recompiledRegions.begin(); region != state->recompiledRegions.end();)
     {
@@ -2987,6 +3192,110 @@ static uint64_t InvalidateRange(GuestRuntimeState* state, uint64_t start, uint64
     }
 
     return dropped;
+}
+
+static void SetAsideTranslations(GuestRuntimeState* state, uint64_t start, uint64_t end)
+{
+    if (!PagesAllow(state, start, end - start, PAGE_COMMITTED | PAGE_READABLE))
+    {
+        return;
+    }
+
+    SetAsideCode aside;
+    uint64_t low = start;
+    uint64_t high = end;
+
+    {
+        std::lock_guard<std::mutex> guard(state->translatedMutex);
+        std::vector<uint64_t> candidates =
+            CandidatesOnPages(state->translatedByPage, start / state->pageBytes, end / state->pageBytes, state->translatedBlocks);
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+        for (uint64_t key : candidates)
+        {
+            auto entry = state->translatedBlocks.find(key);
+            if (entry == state->translatedBlocks.end())
+            {
+                continue;
+            }
+
+            const TranslatedBlock& translated = entry->second;
+            if (translated.rangeEnd <= start || end <= translated.rangeStart)
+            {
+                continue;
+            }
+
+            if (!PagesAllow(state, translated.rangeStart, translated.rangeEnd - translated.rangeStart, PAGE_COMMITTED | PAGE_READABLE))
+            {
+                continue;
+            }
+
+            low = std::min(low, translated.rangeStart);
+            high = std::max(high, translated.rangeEnd);
+            aside.blocks.emplace_back(key, translated);
+        }
+    }
+
+    if (aside.blocks.empty())
+    {
+        return;
+    }
+
+    aside.start = low;
+    aside.bytes.assign(HostAddress(state, low), HostAddress(state, high));
+
+    std::lock_guard<std::mutex> guard(state->setAsideMutex);
+    state->setAside.push_back(std::move(aside));
+}
+
+static void RestoreTranslations(GuestRuntimeState* state, uint64_t start, uint64_t end)
+{
+    std::lock_guard<std::mutex> guard(state->setAsideMutex);
+    uint64_t restored = 0;
+    uint64_t changed = 0;
+
+    for (SetAsideCode& aside : state->setAside)
+    {
+        if (aside.start >= end || aside.start + aside.bytes.size() <= start)
+        {
+            continue;
+        }
+
+        std::erase_if(aside.blocks, [&](const std::pair<uint64_t, TranslatedBlock>& kept) {
+            const uint64_t from = kept.second.rangeStart;
+            const uint64_t length = kept.second.rangeEnd - from;
+            if (kept.second.rangeEnd <= start || end <= from)
+            {
+                return false;
+            }
+
+            if (!PagesAllow(state, from, length, PAGE_COMMITTED | PAGE_EXECUTABLE) || PagesTouch(state, from, length, PAGE_WRITABLE))
+            {
+                return false;
+            }
+
+            if (memcmp(HostAddress(state, from), aside.bytes.data() + (from - aside.start), (size_t)length) != 0)
+            {
+                changed += 1;
+                return true;
+            }
+
+            AddTranslatedBlock(state, kept.first, kept.second);
+            restored += 1;
+            return true;
+        });
+    }
+
+    std::erase_if(state->setAside, [](const SetAsideCode& aside) {
+        return aside.blocks.empty();
+    });
+
+    if ((restored != 0 || changed != 0) && Settings::Tracing("blocks"))
+    {
+        fprintf(stderr, "[guestruntime] code at %016llx is read-only again: %llu translated blocks restored, %llu dropped as patched\n",
+                (unsigned long long)start, (unsigned long long)restored, (unsigned long long)changed);
+    }
 }
 
 void GuestRuntime::InvalidateBlocks(Instance& instance, GuestState::GuestAddress address, uint64_t length)

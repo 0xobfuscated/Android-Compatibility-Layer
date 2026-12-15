@@ -65,6 +65,7 @@ namespace WindowBridge
     bool ConsumeFrame(Session& session);
     bool ConsumeResize(Session& session, uint32_t& width, uint32_t& height);
     Result SetFullscreen(Session& session, bool fullscreen);
+    bool SetIcon(Session& session, const std::string& pixels);
     bool NextInputEvent(Session& session, WaylandClient::InputEvent& event);
     bool IsCloseRequested(Session& session);
     uint64_t LastFrameTimeNanos(Session& session);

@@ -2,6 +2,7 @@
 
 #include "Platform/Platform.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
@@ -881,8 +882,21 @@ static ElfLoader::Result FinalizeProtection(const ElfLoader::Namespace& libraryN
         uint64_t end = RoundDown(library.loadBias + program.p_vaddr + program.p_memsz, hostPage);
         if (end <= start) continue;
 
-        if (!addressSpace.Protect(addressSpace.context, (GuestState::GuestAddress)start, end - start, true, false, false))
-            return ElfLoader::Result::MappingFailed;
+        for (const ElfLoader::Segment& segment : library.segments)
+        {
+            uint64_t segmentStart = (uint64_t)segment.guestAddress;
+            uint64_t from = std::max(start, segmentStart);
+            uint64_t to = std::min(end, segmentStart + segment.length);
+            if (to <= from)
+            {
+                continue;
+            }
+
+            if (!addressSpace.Protect(addressSpace.context, (GuestState::GuestAddress)from, to - from, true, false, false))
+            {
+                return ElfLoader::Result::MappingFailed;
+            }
+        }
     }
 
     return ElfLoader::Result::Ok;
