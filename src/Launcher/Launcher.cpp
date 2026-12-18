@@ -88,7 +88,8 @@ void Launcher::PrintUsage(const char* program)
     fprintf(stderr, "  --uninstall <package>  forget a package and delete its data\n");
     fprintf(stderr, "  --keep-data   with --uninstall, remove the apk but keep the data directory\n");
     fprintf(stderr, "  --list        print the installed packages, then exit\n");
-    fprintf(stderr, "  --network     let the guest reach the network, which it otherwise cannot\n");
+    fprintf(stderr, "  --network     let the guest reach the network\n");
+    fprintf(stderr, "  --no-network  keep the guest off the network\n");
     fprintf(stderr, "  --window WxH  a window of exactly this many pixels\n");
     fprintf(stderr, "  --density N   the dots per inch the guest is told the screen has\n");
     fprintf(stderr, "  --strict      abort on any unimplemented framework method instead of returning a default, the default\n");
@@ -848,6 +849,12 @@ Launcher::Result Launcher::ParseArguments(int argc, char** argv, Options& option
         if (strcmp(argument, "--network") == 0)
         {
             options.network = true;
+            continue;
+        }
+
+        if (strcmp(argument, "--no-network") == 0)
+        {
+            options.network = false;
             continue;
         }
 

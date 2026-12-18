@@ -90,7 +90,7 @@ namespace Launcher
         bool decorated = false;
         bool undecorated = false;
         bool fullscreen = false;
-        bool network = false;
+        bool network = true;
         bool translateOnly = false;
         bool aheadOfTime = true;
         int windowWidth = 0;

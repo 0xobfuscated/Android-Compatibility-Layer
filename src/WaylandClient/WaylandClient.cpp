@@ -21,6 +21,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include "cursor-shape-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "viewporter-client-protocol.h"
@@ -1052,6 +1053,13 @@ static void HandleRegistryGlobal(void* data, wl_registry* registry, uint32_t nam
         return;
     }
 
+    if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0)
+    {
+        connection->cursorShapes =
+            static_cast<wp_cursor_shape_manager_v1*>(wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1));
+        return;
+    }
+
     if (strcmp(interface, wl_subcompositor_interface.name) == 0)
     {
         connection->subcompositor = static_cast<wl_subcompositor*>(wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
@@ -1257,6 +1265,14 @@ static int CreateAnonymousFile(size_t sizeBytes)
 
 static void ShowDefaultCursor(WaylandClient::Connection* connection, wl_pointer* pointer, uint32_t serial)
 {
+    if (connection->cursorShapes)
+    {
+        wp_cursor_shape_device_v1* device = wp_cursor_shape_manager_v1_get_pointer(connection->cursorShapes, pointer);
+        wp_cursor_shape_device_v1_set_shape(device, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        wp_cursor_shape_device_v1_destroy(device);
+        return;
+    }
+
     if (!connection->cursorTheme)
     {
         const char* size = getenv("XCURSOR_SIZE");
@@ -1636,6 +1652,10 @@ void WaylandClient::Disconnect(Connection& connection)
 #if defined(RUNTIME_HAVE_LIBDECOR)
     if (connection.frames) gFrames.release(connection.frames);
 #endif
+    if (connection.cursorShapes)
+    {
+        wp_cursor_shape_manager_v1_destroy(connection.cursorShapes);
+    }
     if (connection.cursorSurface) wl_surface_destroy(connection.cursorSurface);
     if (connection.cursorTheme) wl_cursor_theme_destroy(connection.cursorTheme);
     if (connection.icons)

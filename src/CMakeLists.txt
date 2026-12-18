@@ -363,6 +363,10 @@ if(RUNTIME_ENABLE_GRAPHICS)
     runtime_add_wayland_protocol(WaylandClientImpl
         ${RUNTIME_WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml viewporter)
     runtime_add_wayland_protocol(WaylandClientImpl
+        ${RUNTIME_WAYLAND_PROTOCOLS_DIR}/staging/cursor-shape/cursor-shape-v1.xml cursor-shape-v1)
+    runtime_add_wayland_protocol(WaylandClientImpl
+        ${RUNTIME_WAYLAND_PROTOCOLS_DIR}/unstable/tablet/tablet-unstable-v2.xml tablet-unstable-v2)
+    runtime_add_wayland_protocol(WaylandClientImpl
         ${CMAKE_SOURCE_DIR}/third_party/wayland-protocols/xdg-toplevel-icon-v1.xml xdg-toplevel-icon-v1)
 
     add_executable(WindowSmokeTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/window/WindowSmokeTest.cpp)

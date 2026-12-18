@@ -29,6 +29,7 @@ struct ElfDynamicInfo
     uint64_t symbolTable = 0;
     uint64_t symbolEntrySize = sizeof(Elf64_Sym);
     uint64_t gnuHash = 0;
+    uint64_t sysvHash = 0;
     uint64_t rela = 0;
     uint64_t relaSize = 0;
     uint64_t relaEntrySize = sizeof(Elf64_Rela);
@@ -52,6 +53,7 @@ struct ElfDynamicInfo
     uint64_t sonameOffset = 0;
     bool hasSoname = false;
     bool hasGnuHash = false;
+    bool hasSysvHash = false;
     std::vector<uint64_t> neededOffsets;
 };
 
@@ -189,6 +191,10 @@ static ElfLoader::Result ParseDynamic(const uint8_t* data, uint64_t length, cons
                 info.gnuHash = value;
                 info.hasGnuHash = true;
                 break;
+            case DT_HASH:
+                info.sysvHash = value;
+                info.hasSysvHash = true;
+                break;
             case DT_RELA: info.rela = value; break;
             case DT_RELASZ: info.relaSize = value; break;
             case DT_RELAENT: info.relaEntrySize = value; break;
@@ -295,14 +301,37 @@ static bool DeriveSymbolCount(const uint8_t* data, uint64_t length, const Elf64_
     return true;
 }
 
+static bool DeriveSysvSymbolCount(const uint8_t* data, uint64_t length, const Elf64_Ehdr& header, uint64_t hashAddress,
+                                  uint64_t& symbolCount)
+{
+    uint64_t headerOffset = 0;
+    if (!FileOffsetOf(data, length, header, hashAddress, 8, headerOffset)) return false;
+
+    uint32_t fields[2];
+    if (!ReadImage(data, length, headerOffset, fields, sizeof(fields))) return false;
+
+    symbolCount = fields[1];
+    return symbolCount <= MAX_DYNAMIC_SYMBOLS;
+}
+
 static ElfLoader::Result CollectSymbols(const uint8_t* data, uint64_t length, const Elf64_Ehdr& header, const ElfDynamicInfo& info,
                                         uint64_t loadBias, std::vector<ElfLoader::Symbol>& symbols)
 {
-    if (!info.hasGnuHash) return ElfLoader::Result::MalformedElf;
     if (info.symbolTable == 0 || info.stringTable == 0) return ElfLoader::Result::MalformedElf;
 
     uint64_t symbolCount = 0;
-    if (!DeriveSymbolCount(data, length, header, info.gnuHash, symbolCount)) return ElfLoader::Result::MalformedElf;
+    if (info.hasGnuHash)
+    {
+        if (!DeriveSymbolCount(data, length, header, info.gnuHash, symbolCount)) return ElfLoader::Result::MalformedElf;
+    }
+    else if (info.hasSysvHash)
+    {
+        if (!DeriveSysvSymbolCount(data, length, header, info.sysvHash, symbolCount)) return ElfLoader::Result::MalformedElf;
+    }
+    else
+    {
+        return ElfLoader::Result::MalformedElf;
+    }
 
     uint64_t stringOffset = 0;
     if (!FileOffsetOf(data, length, header, info.stringTable, info.stringTableSize, stringOffset)) return ElfLoader::Result::MalformedElf;

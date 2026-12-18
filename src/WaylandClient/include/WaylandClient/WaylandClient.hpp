@@ -29,6 +29,7 @@ struct wp_presentation;
 struct zxdg_decoration_manager_v1;
 struct zxdg_toplevel_decoration_v1;
 struct zwp_linux_dmabuf_v1;
+struct wp_cursor_shape_manager_v1;
 struct wp_viewporter;
 struct wp_viewport;
 struct libdecor;
@@ -174,6 +175,7 @@ namespace WaylandClient
         libdecor* frames = nullptr;
         wl_surface* contentSurface = nullptr;
         wl_surface* pointerSurface = nullptr;
+        wp_cursor_shape_manager_v1* cursorShapes = nullptr;
         wl_cursor_theme* cursorTheme = nullptr;
         wl_surface* cursorSurface = nullptr;
         uint32_t foreignTouches = 0;
