@@ -419,6 +419,26 @@ static bool ResolveInGroup(const ElfLoader::Namespace& libraryNamespace, uint32_
     return false;
 }
 
+static bool ResolveInLoadGroup(const ElfLoader::Namespace& libraryNamespace, const std::string& name, uint64_t& address)
+{
+    for (const ElfLoader::Library& library : libraryNamespace.loaded)
+    {
+        if (library.moduleId < libraryNamespace.loadGroupModuleId)
+        {
+            continue;
+        }
+
+        const ElfLoader::Symbol* symbol = FindDefinedSymbol(library, name);
+        if (symbol)
+        {
+            address = (uint64_t)symbol->guestAddress;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static ElfLoader::Result ApplyThreadLocalRelocation(ElfLoader::Namespace& libraryNamespace, ElfLoader::Library& library, uint32_t type,
                                                     uint32_t symbolIndex, uint64_t target, int64_t addend)
 {
@@ -659,7 +679,8 @@ static ElfLoader::Result ApplyRelaEntries(ElfLoader::Namespace& libraryNamespace
         {
             resolved = (uint64_t)symbol.guestAddress;
         }
-        else if (!ResolveInGroup(libraryNamespace, library.moduleId, symbol.name, resolved))
+        else if (!ResolveInGroup(libraryNamespace, library.moduleId, symbol.name, resolved)
+                 && !ResolveInLoadGroup(libraryNamespace, symbol.name, resolved))
         {
             GuestState::GuestAddress stub{};
             const ElfLoader::HostResolver& resolver = libraryNamespace.configuration.hostResolver;
@@ -961,6 +982,26 @@ static bool RunInitializerArray(const ElfLoader::Library& library, const GuestSt
     return true;
 }
 
+struct LoadGroupScope
+{
+    ElfLoader::Namespace& libraryNamespace;
+
+    explicit LoadGroupScope(ElfLoader::Namespace& target)
+        : libraryNamespace(target)
+    {
+        if (libraryNamespace.loadDepth == 0)
+        {
+            libraryNamespace.loadGroupModuleId = libraryNamespace.nextModuleId;
+        }
+        libraryNamespace.loadDepth += 1;
+    }
+
+    ~LoadGroupScope()
+    {
+        libraryNamespace.loadDepth -= 1;
+    }
+};
+
 static ElfLoader::Result LoadImage(ElfLoader::Namespace& libraryNamespace, const uint8_t* data, uint64_t length, const std::string& fallbackName,
                                    const std::string& path, uint32_t& moduleId)
 {
@@ -975,6 +1016,8 @@ static ElfLoader::Result LoadImage(ElfLoader::Namespace& libraryNamespace, const
     if (header.e_type != ET_DYN) return ElfLoader::Result::NotAnElf;
     if (header.e_phentsize != sizeof(Elf64_Phdr)) return ElfLoader::Result::MalformedElf;
     if (header.e_phnum == 0 || header.e_phnum > MAX_PROGRAM_HEADERS) return ElfLoader::Result::MalformedElf;
+
+    LoadGroupScope group(libraryNamespace);
 
     ElfLoader::Library library;
     library.moduleId = libraryNamespace.nextModuleId;

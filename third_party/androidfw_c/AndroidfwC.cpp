@@ -607,21 +607,11 @@ int AndroidfwAssetList(AndroidfwApk* apk, const char* directory, char* out, int 
     std::unique_ptr<android::AssetDir> listing = apk->assetManager.OpenDir(directory);
     if (!listing) return ANDROIDFW_ABSENT;
 
-    std::string prefix = directory[0] == '\0' ? std::string() : std::string(directory) + "/";
-
     std::string joined;
     for (size_t index = 0; index < listing->getFileCount(); ++index)
     {
-        std::string name = listing->getFileName(index).c_str();
-
-        std::unique_ptr<android::Asset> probe =
-            apk->assetManager.Open(prefix + name, apk->applicationCookie, android::Asset::ACCESS_RANDOM);
-
-        if (!probe) probe = apk->assetManager.Open(prefix + name, android::Asset::ACCESS_RANDOM);
-        if (!probe) continue;
-
         if (!joined.empty()) joined.push_back('\n');
-        joined.append(name);
+        joined.append(listing->getFileName(index).c_str());
     }
 
     return CopyOut(joined, out, outSize);
@@ -823,6 +813,38 @@ int AndroidfwXmlElementName(AndroidfwXml* xml, char* out, int outSize)
     const char16_t* name = xml->tree.getElementName(&length);
     if (!name) return ANDROIDFW_ABSENT;
     return CopyOut(Utf16ToUtf8(name, length), out, outSize);
+}
+
+int AndroidfwXmlElementNamespace(AndroidfwXml* xml, char* out, int outSize)
+{
+    if (!xml)
+    {
+        return ANDROIDFW_ABSENT;
+    }
+
+    size_t length = 0;
+    const char16_t* value = xml->tree.getElementNamespace(&length);
+    if (!value)
+    {
+        return ANDROIDFW_ABSENT;
+    }
+    return CopyOut(Utf16ToUtf8(value, length), out, outSize);
+}
+
+int AndroidfwXmlText(AndroidfwXml* xml, char* out, int outSize)
+{
+    if (!xml)
+    {
+        return ANDROIDFW_ABSENT;
+    }
+
+    size_t length = 0;
+    const char16_t* value = xml->tree.getText(&length);
+    if (!value)
+    {
+        return ANDROIDFW_ABSENT;
+    }
+    return CopyOut(Utf16ToUtf8(value, length), out, outSize);
 }
 
 int AndroidfwXmlAttributeCount(AndroidfwXml* xml)

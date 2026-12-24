@@ -2261,6 +2261,10 @@ static bool SplitExportedNativeName(const std::string& symbol, std::string& clas
     for (size_t index = 0; index + 1 < body.size(); ++index)
     {
         if (body[index] != '_' || body[index + 1] != '_') continue;
+        if (index + 2 < body.size() && (body[index + 2] == '0' || body[index + 2] == '1'))
+        {
+            continue;
+        }
 
         mangledArguments = body.substr(index + 2);
         body = body.substr(0, index);

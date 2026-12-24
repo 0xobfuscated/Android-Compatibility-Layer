@@ -281,9 +281,9 @@ PackageRegistry::Result PackageRegistry::Save(const std::string& indexPath, cons
     return Result::Ok;
 }
 
-PackageRegistry::Result PackageRegistry::Install(const std::string& apkPath, const std::string& dataRoot,
-                                                 const std::string& frameworkResources, std::vector<Entry>& entries,
-                                                 Entry& installed)
+PackageRegistry::Result PackageRegistry::Install(const std::string& apkPath, const std::vector<std::string>& splitPaths,
+                                                 const std::string& dataRoot, const std::string& frameworkResources,
+                                                 std::vector<Entry>& entries, Entry& installed)
 {
     Apk::Package package;
 
@@ -314,6 +314,26 @@ PackageRegistry::Result PackageRegistry::Install(const std::string& apkPath, con
     const std::string destination = InstalledApkPath(dataRoot, entry.packageName);
 
     if (destination != apkPath && !CopyFile(apkPath, destination)) return Result::CopyFailed;
+
+    std::vector<std::string> kept;
+    for (const std::string& split : splitPaths)
+    {
+        std::string splitName;
+        if (Apk::ReadSplitName(split, splitName) != Apk::Result::Ok || splitName.empty() || splitName.find('/') != std::string::npos)
+        {
+            return Result::NotAnArchive;
+        }
+
+        const std::string target = directory + "/split_" + splitName + ".apk";
+        if (target != split && !CopyFile(split, target))
+        {
+            return Result::CopyFailed;
+        }
+
+        kept.push_back(target);
+    }
+
+    Apk::RemoveOtherSplits(destination, kept);
 
     entry.apkPath = destination;
     entry.dataPath = directory;

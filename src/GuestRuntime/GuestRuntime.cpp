@@ -302,6 +302,7 @@ static constexpr uint8_t PAGE_EXECUTABLE = 1u << 3;
 struct GuestThread
 {
     std::thread worker;
+    uint64_t identity = 0;
     uint64_t returnValue = 0;
     std::atomic<bool> finished{false};
     bool joined = false;
@@ -357,6 +358,7 @@ struct GuestRuntimeState
 
     uint64_t stubBase = 0;
     uint64_t stubLength = 0;
+    std::vector<std::pair<std::string, uint64_t>> platformImages;
     uint64_t mainThreadPointer = 0;
 
     ElfLoader::Namespace libraryNamespace;
@@ -610,6 +612,25 @@ static int ProtectionBits(bool readable, bool writable, bool executable)
     return protection;
 }
 
+static uint8_t PageFlagsFor(bool readable, bool writable, bool executable)
+{
+    uint8_t flags = PAGE_COMMITTED;
+    if (readable || executable)
+    {
+        flags |= PAGE_READABLE;
+    }
+    if (writable)
+    {
+        flags |= PAGE_WRITABLE;
+    }
+    if (executable)
+    {
+        flags |= PAGE_EXECUTABLE;
+    }
+
+    return flags;
+}
+
 static GuestRuntime::Result ProtectIn(GuestRuntimeState* state, uint64_t address, uint64_t length, bool readable, bool writable,
                                       bool executable)
 {
@@ -639,10 +660,7 @@ static GuestRuntime::Result ProtectIn(GuestRuntimeState* state, uint64_t address
         if (mprotect(HostAddress(state, start), (size_t)(end - start), ProtectionBits(readable, writable, executable)) != 0)
             return GuestRuntime::Result::OutOfGuestMemory;
 
-        uint8_t flags = PAGE_COMMITTED;
-        if (readable || executable) flags |= PAGE_READABLE;
-        if (writable) flags |= PAGE_WRITABLE;
-        if (executable) flags |= PAGE_EXECUTABLE;
+        uint8_t flags = PageFlagsFor(readable, writable, executable);
 
         for (uint64_t page = (start - state->arenaBase) / state->pageBytes; page < (end - state->arenaBase) / state->pageBytes; ++page)
             state->pageFlags[(size_t)page] = flags;
@@ -2331,7 +2349,7 @@ static void MapSentinelReturnPage(uint64_t pageBytes)
     });
 }
 
-static void WriteStubHeader(GuestRuntimeState* state)
+static void WriteImageHeader(GuestRuntimeState* state, uint64_t base, uint64_t length)
 {
     Elf64_Ehdr header = {};
     memcpy(header.e_ident, ELFMAG, SELFMAG);
@@ -2349,13 +2367,13 @@ static void WriteStubHeader(GuestRuntimeState* state)
     Elf64_Phdr program = {};
     program.p_type = PT_LOAD;
     program.p_flags = PF_R | PF_X;
-    program.p_filesz = state->stubLength;
-    program.p_memsz = state->stubLength;
+    program.p_filesz = length;
+    program.p_memsz = length;
     program.p_align = GuestRuntime::STUB_HEADER_BYTES;
 
-    memset(HostAddress(state, state->stubBase), 0, GuestRuntime::STUB_HEADER_BYTES);
-    memcpy(HostAddress(state, state->stubBase), &header, sizeof(header));
-    memcpy(HostAddress(state, state->stubBase + header.e_phoff), &program, sizeof(program));
+    memset(HostAddress(state, base), 0, GuestRuntime::STUB_HEADER_BYTES);
+    memcpy(HostAddress(state, base), &header, sizeof(header));
+    memcpy(HostAddress(state, base + header.e_phoff), &program, sizeof(program));
 }
 
 GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, Instance& instance)
@@ -2446,7 +2464,7 @@ GuestRuntime::Result GuestRuntime::Create(const Configuration& configuration, In
         memcpy(HostAddress(state, state->stubBase + offset), &word, sizeof(word));
     }
 
-    WriteStubHeader(state);
+    WriteImageHeader(state, state->stubBase, state->stubLength);
     ProtectIn(state, state->stubBase, state->stubLength, true, false, true);
 
     AbiBridge::RegistryConfiguration registryConfiguration;
@@ -2620,6 +2638,53 @@ GuestRuntime::Result GuestRuntime::Commit(Instance& instance, GuestState::GuestA
     return CommitIn(Implementation(instance), (uint64_t)address, length, readable, writable, executable);
 }
 
+bool GuestRuntime::ClaimFreeImagePages(Instance& instance, GuestState::GuestAddress address, uint64_t length, bool readable,
+                                       bool writable, bool executable)
+{
+    GuestRuntimeState* state = Implementation(instance);
+    uint64_t start = (uint64_t)address;
+    if (!state || length == 0 || start % state->pageBytes != 0)
+    {
+        return false;
+    }
+
+    uint64_t size = RoundUpTo(length, state->pageBytes);
+    uint64_t regionEnd = state->imageRegionBase + GuestRuntime::IMAGE_REGION_LENGTH;
+    if (size < length || start < state->imageRegionBase || start >= regionEnd || size > regionEnd - start)
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> guard(state->arenaMutex);
+
+    uint64_t firstPage = (start - state->arenaBase) / state->pageBytes;
+    uint64_t lastPage = firstPage + size / state->pageBytes;
+    if (lastPage > state->pageFlags.size())
+    {
+        return false;
+    }
+
+    for (uint64_t page = firstPage; page < lastPage; ++page)
+    {
+        if (state->pageFlags[(size_t)page] != 0)
+        {
+            return false;
+        }
+    }
+
+    if (mprotect(HostAddress(state, start), (size_t)size, ProtectionBits(readable, writable, executable)) != 0)
+    {
+        return false;
+    }
+
+    for (uint64_t page = firstPage; page < lastPage; ++page)
+    {
+        state->pageFlags[(size_t)page] = PageFlagsFor(readable, writable, executable);
+    }
+
+    return true;
+}
+
 GuestRuntime::Result GuestRuntime::Protect(Instance& instance, GuestState::GuestAddress address, uint64_t length, bool readable, bool writable,
                                            bool executable)
 {
@@ -2718,6 +2783,40 @@ GuestRuntime::Result GuestRuntime::RegisterTranslatedBlock(Instance& instance, G
     return Result::Ok;
 }
 
+static GuestRuntime::Result AddPlatformImage(GuestRuntimeState* state, const std::string& path)
+{
+    {
+        std::lock_guard<std::mutex> guard(state->libraryMutex);
+        for (const auto& platform : state->platformImages)
+        {
+            if (platform.first == path)
+            {
+                return GuestRuntime::Result::Ok;
+            }
+        }
+    }
+
+    GuestState::GuestAddress image{};
+    GuestRuntime::Result reserved = ReserveIn(state, Platform::GUEST_MAX_PAGE_BYTES, Platform::GUEST_MAX_PAGE_BYTES, image);
+    if (reserved != GuestRuntime::Result::Ok)
+    {
+        return reserved;
+    }
+
+    GuestRuntime::Result committed = CommitIn(state, (uint64_t)image, Platform::GUEST_MAX_PAGE_BYTES, true, true, false);
+    if (committed != GuestRuntime::Result::Ok)
+    {
+        return committed;
+    }
+
+    WriteImageHeader(state, (uint64_t)image, Platform::GUEST_MAX_PAGE_BYTES);
+    ProtectIn(state, (uint64_t)image, Platform::GUEST_MAX_PAGE_BYTES, true, false, false);
+
+    std::lock_guard<std::mutex> guard(state->libraryMutex);
+    state->platformImages.push_back({path, (uint64_t)image});
+    return GuestRuntime::Result::Ok;
+}
+
 GuestRuntime::Result GuestRuntime::RegisterPlatformProxies(Instance& instance)
 {
     GuestRuntimeState* state = Implementation(instance);
@@ -2732,7 +2831,33 @@ GuestRuntime::Result GuestRuntime::RegisterPlatformProxies(Instance& instance)
     for (const char* soname : PLATFORM_SONAMES)
     {
         AbiBridge::Result registered = AbiBridge::RegisterProxyLibrary(state->registry, soname);
-        if (registered != AbiBridge::Result::Ok && registered != AbiBridge::Result::AlreadyRegistered) return Result::ArenaUnavailable;
+        if (registered == AbiBridge::Result::AlreadyRegistered)
+        {
+            continue;
+        }
+        if (registered != AbiBridge::Result::Ok)
+        {
+            return Result::ArenaUnavailable;
+        }
+        if (strcmp(soname, "libc.so") == 0)
+        {
+            continue;
+        }
+
+        Result added = AddPlatformImage(state, std::string("/system/lib64/") + soname);
+        if (added != Result::Ok)
+        {
+            return added;
+        }
+    }
+
+    for (const char* path : {GuestRuntime::PROGRAM_PATH, GuestRuntime::LINKER_PATH})
+    {
+        Result added = AddPlatformImage(state, path);
+        if (added != Result::Ok)
+        {
+            return added;
+        }
     }
 
     return Result::Ok;
@@ -2776,6 +2901,17 @@ void GuestRuntime::DescribeModules(Instance& instance, std::vector<Module>& modu
         described.threadLocalModuleId = library.threadLocalStorage.present ? library.threadLocalStorage.moduleId : 0;
         described.loadEventCount = loaded;
 
+        modules.push_back(described);
+    }
+
+    for (const auto& platform : state->platformImages)
+    {
+        Module described;
+        described.path = platform.first;
+        described.loadBias = platform.second;
+        described.programHeaderAddress = platform.second + sizeof(Elf64_Ehdr);
+        described.programHeaderCount = 1;
+        described.loadEventCount = loaded;
         modules.push_back(described);
     }
 
@@ -2968,7 +3104,6 @@ GuestRuntime::Result GuestRuntime::StartThread(Instance& instance, GuestState::G
 
     state->threads.emplace_back();
     GuestThread& record = state->threads.back();
-    handle = state->threads.size();
 
     GuestThread* target = &record;
     uint64_t entry = (uint64_t)entryAddress;
@@ -2999,6 +3134,9 @@ GuestRuntime::Result GuestRuntime::StartThread(Instance& instance, GuestState::G
         target->finished.store(true, std::memory_order_release);
     });
 
+    handle = (uint64_t)record.worker.native_handle();
+    record.identity = handle;
+
     Bump(state->statistics.threadsStarted);
     return Result::Ok;
 }
@@ -3012,10 +3150,19 @@ GuestRuntime::Result GuestRuntime::JoinThread(Instance& instance, uint64_t handl
 
     {
         std::lock_guard<std::mutex> guard(state->threadMutex);
-        if (handle == 0 || handle > state->threads.size()) return Result::ThreadCreationFailed;
+        for (GuestThread& candidate : state->threads)
+        {
+            if (candidate.identity == handle && !candidate.joined)
+            {
+                record = &candidate;
+                break;
+            }
+        }
 
-        record = &state->threads[(size_t)handle - 1];
-        if (record->joined) return Result::ThreadCreationFailed;
+        if (!record)
+        {
+            return Result::ThreadCreationFailed;
+        }
         record->joined = true;
     }
 

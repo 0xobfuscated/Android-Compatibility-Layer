@@ -331,6 +331,11 @@ public class ContextImpl extends Context
             return mAppWidgetManager;
         }
 
+        if (Context.TEXT_SERVICES_MANAGER_SERVICE.equals(name))
+        {
+            return new android.view.textservice.TextServicesManager();
+        }
+
         if (Context.SEARCH_SERVICE.equals(name))
         {
             if (mSearchManager == null) mSearchManager = new android.app.SearchManager(this);
@@ -405,6 +410,10 @@ public class ContextImpl extends Context
             case Context.POWER_WHITELIST_MANAGER: return new android.os.PowerWhitelistManager(this);
             case Context.POWER_EXEMPTION_SERVICE: return new android.os.PowerExemptionManager(this);
             case Context.CREDENTIAL_SERVICE: return new android.credentials.CredentialManager(this);
+            case "permission_controller":
+                return new Object();
+            case Context.COMPANION_DEVICE_SERVICE:
+                return new android.companion.CompanionDeviceManager();
             default: return null;
         }
     }
@@ -436,8 +445,7 @@ public class ContextImpl extends Context
     @Override
     public android.content.SharedPreferences getSharedPreferences(String name, int mode)
     {
-        if (name == null) throw new IllegalArgumentException("preferences name must not be null");
-        return RuntimeSharedPreferences.forName(ensureDir(new java.io.File(mDataDir, "shared_prefs")), name);
+        return RuntimeSharedPreferences.forName(ensureDir(new java.io.File(mDataDir, "shared_prefs")), String.valueOf(name));
     }
 
     @Override

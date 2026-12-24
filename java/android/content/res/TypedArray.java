@@ -243,7 +243,12 @@ public class TypedArray implements AutoCloseable
         }
 
         int resourceId = mData[index * STYLE_NUM_ENTRIES + STYLE_RESOURCE_ID];
-        return resourceId == 0 ? null : mResources.getDrawable(resourceId);
+        if (resourceId == 0)
+        {
+            return null;
+        }
+
+        return mResources.getDrawable(resourceId, mTheme);
     }
 
     public android.graphics.Typeface getFont(int index)

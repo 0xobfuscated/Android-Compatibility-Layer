@@ -63,6 +63,7 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
     private final LocalBackForwardList mHistory = new LocalBackForwardList();
     private final Map<String, Object> mJavascriptInterfaces = new HashMap<>();
 
+    private EnginePage mEngine;
     private WebViewClient mWebViewClient;
     private WebChromeClient mWebChromeClient;
     private WebViewRenderProcessClient mRenderProcessClient;
@@ -262,6 +263,11 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
         mDestroyed = true;
         mNavigation++;
         mJavascriptInterfaces.clear();
+        if (mEngine != null)
+        {
+            mEngine.close();
+            mEngine = null;
+        }
     }
 
     @Deprecated
@@ -372,6 +378,11 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
     public void evaluateJavascript(String script, ValueCallback<String> resultCallback)
     {
         checkThread();
+        if (mEngine != null)
+        {
+            mEngine.evaluate(script, resultCallback);
+            return;
+        }
         if (resultCallback == null) return;
         final ValueCallback<String> callback = resultCallback;
         postToWebViewThread(new Runnable()
@@ -696,7 +707,7 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
     public WebViewClient getWebViewClient()
     {
         checkThread();
-        return mWebViewClient == null ? DEFAULT_CLIENT : mWebViewClient;
+        return client();
     }
 
     public WebViewRenderProcess getWebViewRenderProcess()
@@ -756,12 +767,75 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
         checkThread();
         if (object == null || name == null) return;
         mJavascriptInterfaces.put(name, object);
+        if (mEngine != null)
+        {
+            mEngine.installInterfaces(mJavascriptInterfaces);
+        }
     }
 
     public void removeJavascriptInterface(String name)
     {
         checkThread();
         mJavascriptInterfaces.remove(name);
+        if (mEngine != null)
+        {
+            mEngine.installInterfaces(mJavascriptInterfaces);
+        }
+    }
+
+    LocalWebSettings settings()
+    {
+        return mSettings;
+    }
+
+    WebViewClient client()
+    {
+        if (mWebViewClient == null)
+        {
+            return DEFAULT_CLIENT;
+        }
+        return mWebViewClient;
+    }
+
+    Object javascriptInterface(String name)
+    {
+        return mJavascriptInterfaces.get(name);
+    }
+
+    private EnginePage engine()
+    {
+        runtime.WebEngine browser = runtime.WebEngine.get();
+        if (mEngine == null && browser != null)
+        {
+            mEngine = new EnginePage(this, browser);
+            mEngine.installInterfaces(mJavascriptInterfaces);
+        }
+        return mEngine;
+    }
+
+    void enginePageStarted(String url)
+    {
+        mUrl = url;
+        mOriginalUrl = url;
+        mProgress = 10;
+        mHistory.push(new LocalHistoryItem(url, url, displayTitle(url)));
+        getWebViewClient().onPageStarted(this, url, null);
+    }
+
+    void enginePageLoaded(String url, String title)
+    {
+        if (mDestroyed)
+        {
+            return;
+        }
+        LocalHistoryItem current = mHistory.getCurrentItem();
+        if (current != null)
+        {
+            current.setTitle(title);
+        }
+        mUrl = url;
+        mTitle = title;
+        finishNavigation(url, title, false);
     }
 
     public WebMessagePort[] createWebMessageChannel()
@@ -919,9 +993,49 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
     }
 
     @Override
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight)
+    {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        if (mEngine != null)
+        {
+            mEngine.resize(width, height);
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event)
+    {
+        if (mEngine == null)
+        {
+            return super.onTouchEvent(event);
+        }
+
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+        {
+            requestFocus();
+        }
+        mEngine.touch(event);
+        return true;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event)
+    {
+        if (mEngine != null && mEngine.key(event))
+        {
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
     protected void onDraw(Canvas canvas)
     {
         if (Color.alpha(mBackgroundColor) != 0) canvas.drawColor(mBackgroundColor);
+        if (mEngine != null)
+        {
+            mEngine.draw(canvas);
+        }
     }
 
     private void reportFindResult()
@@ -991,6 +1105,13 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
         if (navigation != mNavigation || mDestroyed) return;
         WebChromeClient chromeClient = mWebChromeClient;
         if (chromeClient != null) chromeClient.onProgressChanged(this, 10);
+
+        EnginePage engine = engine();
+        if (engine != null)
+        {
+            engine.load(url, inlineData);
+            return;
+        }
 
         LocalResourceRequest request = new LocalResourceRequest(Uri.parse(url), method, headers);
         LocalResourceError error = null;
@@ -1136,7 +1257,7 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
         HISTORY
     }
 
-    private static final class LocalResourceRequest implements WebResourceRequest
+    static final class LocalResourceRequest implements WebResourceRequest
     {
         private final Uri mUrl;
         private final String mMethod;
@@ -1186,7 +1307,7 @@ public class WebView extends AbsoluteLayout implements ViewTreeObserver.OnGlobal
         }
     }
 
-    private static final class LocalResourceError extends WebResourceError
+    static final class LocalResourceError extends WebResourceError
     {
         private final int mErrorCode;
         private final String mDescription;

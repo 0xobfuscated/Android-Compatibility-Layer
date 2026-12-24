@@ -9,6 +9,7 @@ import android.util.AttributeSet;
 public abstract class Context
 {
     public static final int MODE_PRIVATE = 0x0000;
+    public static final int MODE_ENABLE_WRITE_AHEAD_LOGGING = 0x0008;
     public static final int MODE_WORLD_READABLE = 0x0001;
     public static final int MODE_WORLD_WRITEABLE = 0x0002;
     public static final int MODE_APPEND = 0x8000;
@@ -117,6 +118,7 @@ public abstract class Context
         SERVICE_NAMES_BY_CLASS.put("android.view.LayoutInflater", LAYOUT_INFLATER_SERVICE);
         SERVICE_NAMES_BY_CLASS.put("android.view.WindowManager", WINDOW_SERVICE);
         SERVICE_NAMES_BY_CLASS.put("android.app.UiModeManager", UI_MODE_SERVICE);
+        SERVICE_NAMES_BY_CLASS.put("android.companion.CompanionDeviceManager", COMPANION_DEVICE_SERVICE);
         SERVICE_NAMES_BY_CLASS.put("android.view.accessibility.AccessibilityManager", ACCESSIBILITY_SERVICE);
         SERVICE_NAMES_BY_CLASS.put("android.view.accessibility.CaptioningManager", CAPTIONING_SERVICE);
         SERVICE_NAMES_BY_CLASS.put("android.hardware.camera2.CameraManager", CAMERA_SERVICE);
@@ -541,6 +543,11 @@ public abstract class Context
         return true;
     }
 
+    public boolean moveDatabaseFrom(Context sourceContext, String name)
+    {
+        return true;
+    }
+
     public boolean deleteSharedPreferences(String name)
     {
         java.io.File file = new java.io.File(new java.io.File(getDataDir(), "shared_prefs"), name + ".xml");
@@ -551,6 +558,24 @@ public abstract class Context
     public java.io.File[] getExternalMediaDirs()
     {
         return getExternalFilesDirs(null);
+    }
+
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode,
+            android.database.sqlite.SQLiteDatabase.CursorFactory factory)
+    {
+        return openOrCreateDatabase(name, mode, factory, null);
+    }
+
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode,
+            android.database.sqlite.SQLiteDatabase.CursorFactory factory, android.database.DatabaseErrorHandler errorHandler)
+    {
+        int flags = android.database.sqlite.SQLiteDatabase.CREATE_IF_NECESSARY;
+        if ((mode & MODE_ENABLE_WRITE_AHEAD_LOGGING) != 0)
+        {
+            flags |= android.database.sqlite.SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING;
+        }
+
+        return android.database.sqlite.SQLiteDatabase.openDatabase(getDatabasePath(name).getPath(), factory, flags, errorHandler);
     }
 
     public boolean deleteDatabase(String name)

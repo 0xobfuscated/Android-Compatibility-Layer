@@ -11,6 +11,7 @@ namespace Launcher
     inline constexpr const char* DATA_ROOT_LEAF = ".local/share/acl";
     inline constexpr const char* SDK_ROOT_LEAF = "Android/Sdk";
     inline constexpr const char* NATIVE_LIBRARY_LEAF = "lib";
+    inline constexpr const char* BUNDLE_LEAF = "bundles";
     inline constexpr const char* GUEST_SHIM_LEAF = "libaclguest.so";
     inline constexpr const char* APACHE_HTTP_LIBRARY = "org.apache.http.legacy";
     inline constexpr int APACHE_HTTP_IMPLICIT_BEFORE_SDK = 28;

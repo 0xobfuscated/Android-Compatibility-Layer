@@ -15,7 +15,10 @@
 #include <csignal>
 #include <dirent.h>
 #include <mutex>
+#include <sched.h>
+#include <poll.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <strings.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -179,6 +182,22 @@ static std::string DirectoryOfSelf()
     size_t slash = full.find_last_of('/');
 
     return slash == std::string::npos ? std::string() : full.substr(0, slash);
+}
+
+static const char* LeafOf(const char* path)
+{
+    if (!path)
+    {
+        return "";
+    }
+
+    const char* separator = strrchr(path, '/');
+    if (!separator)
+    {
+        return path;
+    }
+
+    return separator + 1;
 }
 
 static std::string ParentOf(const std::string& directory)
@@ -523,7 +542,7 @@ Launcher::Result Launcher::ManagePackages(const Options& options, int& exitStatu
 
     PackageRegistry::Entry entry;
     const PackageRegistry::Result added =
-        PackageRegistry::Install(options.apkPath, options.dataRoot, options.frameworkResources, installed, entry);
+        PackageRegistry::Install(options.apkPath, options.splitPaths, options.dataRoot, options.frameworkResources, installed, entry);
 
     if (added != PackageRegistry::Result::Ok)
     {
@@ -958,7 +977,25 @@ Launcher::Result Launcher::ParseArguments(int argc, char** argv, Options& option
     }
 
     MakeAbsolute(options.apkPath);
-    Apk::DiscoverSplits(options.apkPath, options.splitPaths);
+
+    const std::string bundleDirectory = options.dataRoot + "/" + BUNDLE_LEAF + "/" + LeafOf(options.apkPath.c_str());
+    std::string basePath;
+
+    const Apk::Result unpacked = Apk::UnpackBundle(options.apkPath, bundleDirectory, basePath, options.splitPaths);
+    if (unpacked != Apk::Result::Ok && unpacked != Apk::Result::FileNotFound && unpacked != Apk::Result::NotAZipArchive)
+    {
+        fprintf(stderr, "[acl] cannot unpack %s: %s\n", options.apkPath.c_str(), Apk::ResultName(unpacked));
+        return Result::ApkOpenFailed;
+    }
+
+    if (basePath.empty())
+    {
+        Apk::DiscoverSplits(options.apkPath, options.splitPaths);
+    }
+    else
+    {
+        options.apkPath = basePath;
+    }
 
     return Result::Ok;
 }
@@ -1502,6 +1539,10 @@ static void ConfineThisProcess(const Launcher::Options& options, const std::stri
     if (fontDirectory) AddPathIfPresent(policy.readablePaths, fontDirectory);
 
     AddPathIfPresent(policy.writablePaths, dataDirectory);
+    if (gPrivateRoot)
+    {
+        AddPathIfPresent(policy.writablePaths, GuestLibc::ANDROID_EXTERNAL_DIRECTORY);
+    }
 
     std::string cacheRoot;
     if (TranslationCache::DefaultRoot(cacheRoot) == TranslationCache::Result::Ok)
@@ -1811,14 +1852,6 @@ static void StopStartupReporter()
     if (gStartupReporter.joinable()) gStartupReporter.join();
 }
 
-static const char* LeafOf(const char* path)
-{
-    if (!path) return "";
-
-    const char* separator = strrchr(path, '/');
-    return separator ? separator + 1 : path;
-}
-
 static std::string gTranslatingLibrary;
 static uint64_t gTranslatingBytes = 0;
 static int gLastPercentShown = -1;
@@ -2108,6 +2141,140 @@ Launcher::Result Launcher::PrepareNativeLibraries(const Options& options, const 
     return Result::Ok;
 }
 
+static void ConfineBrowser(const Launcher::Options& options, const std::string& profile, const std::string& scratch)
+{
+    if (!options.network && unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0)
+    {
+        _exit(1);
+    }
+
+    Sandbox::Policy policy;
+    policy.readablePaths = {"/usr", "/etc", "/opt", "/proc", "/sys", "/var/cache/fontconfig"};
+    policy.writablePaths = {profile, scratch};
+    policy.allowSocketFiles = true;
+    policy.devicePaths = {"/dev/null", "/dev/zero", "/dev/urandom", "/dev/shm"};
+
+    Sandbox::Report report;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || Sandbox::RestrictFilesystem(policy, report) != Sandbox::Result::Ok)
+    {
+        _exit(1);
+    }
+
+    for (const char* name : {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"})
+    {
+        setenv(name, profile.c_str(), 1);
+    }
+    setenv("TMPDIR", scratch.c_str(), 1);
+    for (const char* name : {"DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY"})
+    {
+        unsetenv(name);
+    }
+}
+
+static std::string FindBrowser()
+{
+    const char* chosen = std::getenv("ACL_BROWSER");
+    if (chosen)
+    {
+        return chosen;
+    }
+
+    for (const char* path : {"/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"})
+    {
+        if (access(path, X_OK) == 0)
+        {
+            return path;
+        }
+    }
+
+    return std::string();
+}
+
+static void StartWebEngine(const Launcher::Options& options)
+{
+    const std::string browser = FindBrowser();
+    if (options.translateOnly || ControlChannel::IsConfigured() || browser.empty() || std::getenv("ACL_WEBVIEW_FDS"))
+    {
+        return;
+    }
+
+    int toBrowser[2] = {-1, -1};
+    int fromBrowser[2] = {-1, -1};
+    if (pipe2(toBrowser, O_CLOEXEC) != 0 || pipe2(fromBrowser, O_CLOEXEC) != 0)
+    {
+        return;
+    }
+
+    const std::string profile = options.dataRoot + "/webview/" + LeafOf(options.apkPath.c_str());
+
+    pid_t child = fork();
+
+    if (child == 0)
+    {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        close(toBrowser[1]);
+        close(fromBrowser[0]);
+
+        pollfd waiting{toBrowser[0], POLLIN, 0};
+        if (poll(&waiting, 1, -1) != 1 || (waiting.revents & POLLIN) == 0)
+        {
+            _exit(0);
+        }
+
+        std::error_code ignored;
+        std::filesystem::create_directories(profile, ignored);
+
+        int commands = fcntl(toBrowser[0], F_DUPFD, 10);
+        int answers = fcntl(fromBrowser[1], F_DUPFD, 10);
+        dup2(commands, 3);
+        dup2(answers, 4);
+
+        int sink = open("/dev/null", O_RDWR);
+        dup2(sink, 0);
+        dup2(sink, 1);
+        dup2(sink, 2);
+        close_range(5, ~0u, 0);
+
+        std::string scratch = "/tmp/acl-web-XXXXXX";
+        const char* runtimeDirectory = std::getenv("XDG_RUNTIME_DIR");
+        if (runtimeDirectory)
+        {
+            scratch = std::string(runtimeDirectory) + "/acl-web-" + std::to_string(std::hash<std::string>{}(profile) % 100000000);
+            if (mkdir(scratch.c_str(), 0700) != 0 && errno != EEXIST)
+            {
+                _exit(1);
+            }
+        }
+        else if (!mkdtemp(scratch.data()))
+        {
+            _exit(1);
+        }
+
+        ConfineBrowser(options, profile, scratch);
+
+        const std::string data = "--user-data-dir=" + profile;
+        execl(browser.c_str(), browser.c_str(), "--headless=new", "--remote-debugging-pipe", "--no-sandbox", "--disable-gpu",
+              "--no-first-run", "--hide-scrollbars", "--mute-audio", "--password-store=basic", data.c_str(), (char*)nullptr);
+        _exit(1);
+    }
+
+    close(toBrowser[0]);
+    close(fromBrowser[1]);
+
+    if (child < 0)
+    {
+        close(toBrowser[1]);
+        close(fromBrowser[0]);
+        return;
+    }
+
+    fcntl(toBrowser[1], F_SETFD, 0);
+    fcntl(fromBrowser[0], F_SETFD, 0);
+
+    const std::string descriptors = std::to_string(toBrowser[1]) + "," + std::to_string(fromBrowser[0]);
+    setenv("ACL_WEBVIEW_FDS", descriptors.c_str(), 1);
+}
+
 static bool BecomeWindowHost(const Launcher::Options& options, int& exitStatus)
 {
     if (options.translateOnly || ControlChannel::IsConfigured() || !WindowHost::IsWanted()) return false;
@@ -2212,6 +2379,8 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
     if (!ArtRuntime::PathExists(options.hostRoot)) return Result::HostRootMissing;
     if (!ArtRuntime::PathExists(options.frameworkJar)) return Result::FrameworkJarMissing;
     if (!ArtRuntime::PathExists(options.apkPath)) return Result::ApkNotFound;
+
+    StartWebEngine(options);
 
     if (BecomeWindowHost(options, exitStatus)) return Result::Ok;
 
@@ -2420,6 +2589,7 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
 
     FrameworkJni::SetExternalStorageDirectory(androidExternalDirectory);
     FrameworkJni::SetArchivePath(androidArchivePath);
+    HostBridge::SetMappedArchive(androidArchivePath);
 
     GuestRuntime::Instance guest;
     JniBridge::Instance bridge;
@@ -2474,7 +2644,12 @@ Launcher::Result Launcher::Run(const Options& options, int& exitStatus)
             return Result::VmStartFailed;
         }
 
-        GuestLibc::DescribeAndroidEnvironment(androidDataDirectory, androidExternalDirectory, package.manifest.packageName);
+        GuestLibc::DescribeAndroidEnvironment(androidDataDirectory, androidExternalDirectory, package.manifest.packageName,
+                                              Settings::Lookup(FONT_DIR_SETTING));
+        if (androidLibraryDirectory != libraryDirectory)
+        {
+            HostBridge::MapLibraryDirectory(androidLibraryDirectory, guestLibraryDirectory);
+        }
 
         if (GuestRuntime::RegisterPlatformProxies(guest) != GuestRuntime::Result::Ok ||
             GuestLibc::RegisterAll(guest) != GuestLibc::Result::Ok ||

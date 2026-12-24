@@ -245,11 +245,55 @@ const std::string& HostBridge::MemoryDescription()
 
 static HostBridge::MapsProvider mapsProvider = nullptr;
 static void* mapsContext = nullptr;
+static std::string mappedArchive;
+
+void HostBridge::SetMappedArchive(const std::string& path)
+{
+    mappedArchive = path;
+}
 
 void HostBridge::SetMapsProvider(MapsProvider provider, void* context)
 {
     mapsContext = context;
     mapsProvider = provider;
+}
+
+static HostBridge::MapsProvider auxiliaryVectorProvider = nullptr;
+static void* auxiliaryVectorContext = nullptr;
+
+void HostBridge::SetAuxiliaryVectorProvider(MapsProvider provider, void* context)
+{
+    auxiliaryVectorContext = context;
+    auxiliaryVectorProvider = provider;
+}
+
+static HostBridge::HintPlacer hintPlacer = nullptr;
+static void* hintPlacerContext = nullptr;
+
+void HostBridge::SetHintPlacer(HintPlacer placer, void* context)
+{
+    hintPlacerContext = context;
+    hintPlacer = placer;
+}
+
+static const char* const ANDROID_FONT_LIST = R"(<?xml version="1.0" encoding="utf-8"?>
+<familyset version="23">
+    <family name="sans-serif">
+        <font weight="400" style="normal">Roboto-Regular.ttf</font>
+    </family>
+    <family name="monospace">
+        <font weight="400" style="normal">DroidSansMono.ttf</font>
+    </family>
+    <alias name="Roboto" to="sans-serif" />
+</familyset>
+)";
+
+static std::string androidFontList;
+
+static bool IsOwnProcessFile(const char* path, const std::string& name)
+{
+    return path == "/proc/self/" + name || path == "/proc/thread-self/" + name ||
+           path == "/proc/" + std::to_string(getpid()) + "/" + name;
 }
 
 static const std::string* SyntheticSystemFile(const char* path)
@@ -258,11 +302,25 @@ static const std::string* SyntheticSystemFile(const char* path)
 
     if (strcmp(path, "/proc/cpuinfo") == 0) return &HostBridge::ProcessorDescription();
     if (strcmp(path, "/proc/meminfo") == 0) return &HostBridge::MemoryDescription();
-    if (mapsProvider && (strcmp(path, "/proc/self/maps") == 0 || strcmp(path, "/proc/thread-self/maps") == 0))
+    if (!androidFontList.empty() && strcmp(path, "/system/etc/fonts.xml") == 0)
+    {
+        return &androidFontList;
+    }
+    if (mapsProvider && IsOwnProcessFile(path, "maps"))
     {
         thread_local std::string maps;
         maps = mapsProvider(mapsContext);
+        if (!mappedArchive.empty())
+        {
+            maps += "000070f000000000-000070f000001000 r--p 00000000 00:00 0 " + mappedArchive + "\n";
+        }
         return &maps;
+    }
+    if (auxiliaryVectorProvider && IsOwnProcessFile(path, "auxv"))
+    {
+        thread_local std::string auxiliaryVector;
+        auxiliaryVector = auxiliaryVectorProvider(auxiliaryVectorContext);
+        return &auxiliaryVector;
     }
 
     return nullptr;
@@ -275,6 +333,7 @@ struct AndroidRedirect
 };
 
 static std::vector<AndroidRedirect> androidTree;
+static AndroidRedirect libraryRedirect;
 
 static void AddAndroidRedirect(const std::string& guestPrefix, const std::string& hostPrefix)
 {
@@ -284,9 +343,11 @@ static void AddAndroidRedirect(const std::string& guestPrefix, const std::string
 }
 
 void HostBridge::MapAndroidTree(const char* dataDirectory, const char* externalDirectory, const char* systemDirectory,
-                                const char* packageName)
+                                const char* packageName, const char* fontDirectory)
 {
     androidTree.clear();
+    androidFontList.clear();
+    libraryRedirect = AndroidRedirect();
 
     std::string data = dataDirectory ? dataDirectory : "";
     std::string external = externalDirectory ? externalDirectory : "";
@@ -310,7 +371,35 @@ void HostBridge::MapAndroidTree(const char* dataDirectory, const char* externalD
         AddAndroidRedirect("/mnt/sdcard", external);
     }
 
+    if (fontDirectory && *fontDirectory)
+    {
+        AddAndroidRedirect("/system/fonts", fontDirectory);
+        androidFontList = ANDROID_FONT_LIST;
+    }
+
     AddAndroidRedirect("/system", system);
+}
+
+void HostBridge::MapLibraryDirectory(const std::string& guestDirectory, const std::string& hostDirectory)
+{
+    if (guestDirectory.empty() || hostDirectory.empty())
+    {
+        return;
+    }
+
+    libraryRedirect = {guestDirectory, hostDirectory};
+    androidTree.insert(androidTree.begin(), libraryRedirect);
+}
+
+std::string HostBridge::AndroidLibraryPath(const std::string& hostPath)
+{
+    std::string hostPrefix = libraryRedirect.hostPrefix + "/";
+    if (libraryRedirect.hostPrefix.empty() || hostPath.compare(0, hostPrefix.size(), hostPrefix) != 0)
+    {
+        return hostPath;
+    }
+
+    return libraryRedirect.guestPrefix + "/" + hostPath.substr(hostPrefix.size());
 }
 
 static const char* TranslateGuestPath(const char* path, std::string& storage)
@@ -1354,6 +1443,11 @@ int32_t HostBridge::OpenFile(const char* path, int32_t flags, int32_t mode)
     return open(GuestPath(path), TranslateOpenFlagsToHost(flags), (mode_t)mode);
 }
 
+int32_t HostBridge::CreateFile(const char* path, int32_t mode)
+{
+    return creat(GuestPath(path), (mode_t)mode);
+}
+
 int32_t HostBridge::CloseDescriptor(int32_t descriptor)
 {
     return close(descriptor);
@@ -1512,6 +1606,16 @@ int32_t HostBridge::RemoveDirectory(const char* path)
     return rmdir(GuestPath(path));
 }
 
+int32_t HostBridge::CreateSymbolicLinkAt(const char* target, int32_t directory, const char* path)
+{
+    return symlinkat(target, directory, GuestPath(path));
+}
+
+int32_t HostBridge::RenameAt(int32_t fromDirectory, const char* from, int32_t toDirectory, const char* to)
+{
+    return RenamePathAt(fromDirectory, from, toDirectory, to, 0);
+}
+
 void* HostBridge::OpenDirectory(const char* path)
 {
     return (void*)opendir(GuestPath(path));
@@ -1602,6 +1706,21 @@ int32_t HostBridge::PollDescriptors(void* descriptors, uint64_t count, int32_t t
     return poll((struct pollfd*)descriptors, (nfds_t)count, timeout);
 }
 
+int32_t HostBridge::PollDescriptorsUntil(void* descriptors, uint64_t count, const void* timeout, const void* mask)
+{
+    (void)mask;
+
+    int32_t milliseconds = -1;
+    const struct timespec* span = (const struct timespec*)timeout;
+    if (span && span->tv_sec >= 0)
+    {
+        uint64_t rounded = (uint64_t)span->tv_sec * 1000ull + ((uint64_t)span->tv_nsec + 999999ull) / 1000000ull;
+        milliseconds = (int32_t)std::min<uint64_t>(rounded, INT32_MAX);
+    }
+
+    return poll((struct pollfd*)descriptors, (nfds_t)count, milliseconds);
+}
+
 void HostBridge::SetGuestMemoryRange(uint64_t base, uint64_t length)
 {
     std::lock_guard<std::mutex> guard(guestMappingMutex);
@@ -1634,6 +1753,12 @@ void* HostBridge::MapMemory(void* address, uint64_t length, int32_t protection, 
         RefuseGuestMemoryCall("mmap", (uint64_t)address, length);
         errno = EINVAL;
         return MAP_FAILED;
+    }
+
+    if ((flags & MAP_FIXED) == 0 && address && (flags & MAP_ANONYMOUS) != 0 && hintPlacer &&
+        hintPlacer(hintPlacerContext, (uint64_t)address, length, protection))
+    {
+        return address;
     }
 
     void* mapped = mmap(address, (size_t)length, protection, flags, descriptor, (off_t)offset);
@@ -2117,7 +2242,50 @@ void* HostBridge::ErrorLocation()
 
 int32_t HostBridge::OpenFileAt(int32_t directory, const char* path, int32_t flags, int32_t mode)
 {
+    const std::string* synthetic = SyntheticSystemFile(path);
+    if (synthetic)
+    {
+        return OpenSyntheticDescriptor(*synthetic);
+    }
+
     return openat(directory, GuestPath(path), TranslateOpenFlagsToHost(flags), (mode_t)mode);
+}
+
+int32_t HostBridge::DescribePathAt(int32_t directory, const char* path, void* out, int32_t flags)
+{
+    struct stat described;
+    int32_t result = fstatat(directory, GuestPath(path), &described, flags);
+    if (result == 0 && out)
+    {
+        StoreGuestStatus(described, out);
+    }
+
+    return result;
+}
+
+int32_t HostBridge::CheckAccessAt(int32_t directory, const char* path, int32_t mode)
+{
+    return faccessat(directory, GuestPath(path), mode, 0);
+}
+
+int64_t HostBridge::ReadLinkAt(int32_t directory, const char* path, char* buffer, uint64_t size)
+{
+    return readlinkat(directory, GuestPath(path), buffer, (size_t)size);
+}
+
+int32_t HostBridge::CreateDirectoryAt(int32_t directory, const char* path, int32_t mode)
+{
+    return mkdirat(directory, GuestPath(path), (mode_t)mode);
+}
+
+int32_t HostBridge::RenamePathAt(int32_t fromDirectory, const char* from, int32_t toDirectory, const char* to, uint32_t flags)
+{
+    return renameat2(fromDirectory, GuestPath(from), toDirectory, GuestPath(to), flags);
+}
+
+int32_t HostBridge::DescribePathExtended(int32_t directory, const char* path, int32_t flags, uint32_t mask, void* out)
+{
+    return statx(directory, GuestPath(path), flags, mask, (struct statx*)out);
 }
 
 int32_t HostBridge::RemovePathAt(int32_t directory, const char* path, int32_t flags)
@@ -2264,6 +2432,13 @@ uint32_t HostBridge::AddressFromText(const char* text)
 const char* HostBridge::AddressToText(int32_t family, const void* address, char* buffer, uint32_t size)
 {
     return inet_ntop(family, address, buffer, (socklen_t)size);
+}
+
+const char* HostBridge::AddressToStaticText(uint32_t address)
+{
+    in_addr value;
+    value.s_addr = address;
+    return inet_ntoa(value);
 }
 
 int32_t HostBridge::AddressFromTextInto(int32_t family, const char* text, void* address)
@@ -2751,6 +2926,12 @@ static std::string programName = "app_process64";
 void HostBridge::SetProgramName(const char* name)
 {
     if (!name) return;
+
+    const char* lastSlash = strrchr(name, '/');
+    if (lastSlash)
+    {
+        name = lastSlash + 1;
+    }
 
     std::lock_guard<std::mutex> guard(programNameMutex);
     programName = name;

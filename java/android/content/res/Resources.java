@@ -443,6 +443,11 @@ public class Resources
 
     public Drawable getDrawable(int resourceId)
     {
+        return getDrawable(resourceId, null);
+    }
+
+    public Drawable getDrawable(int resourceId, Theme theme)
+    {
         TypedValue value = new TypedValue();
         if (!fetchValue(resourceId, value)) return null;
 
@@ -460,7 +465,7 @@ public class Resources
             try
             {
                 parser = getXml(resourceId);
-                return Drawable.createFromXml(this, parser);
+                return Drawable.createFromXml(this, parser, theme);
             }
             catch (Exception failure)
             {
@@ -557,11 +562,6 @@ public class Resources
             android.util.Log.w("Resources", "cannot read image " + path + ": " + failure);
             return null;
         }
-    }
-
-    public Drawable getDrawable(int resourceId, Theme theme)
-    {
-        return getDrawable(resourceId);
     }
 
     public Drawable getDrawableForDensity(int resourceId, int density) throws NotFoundException

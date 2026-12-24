@@ -604,6 +604,11 @@ public class ContentResolver
     {
     }
 
+    public static SyncAdapterType[] getSyncAdapterTypes()
+    {
+        return new SyncAdapterType[0];
+    }
+
     public static boolean getMasterSyncAutomatically()
     {
         return true;

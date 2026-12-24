@@ -328,6 +328,7 @@ target_compile_options(ElfReadelfDifferentialTest PRIVATE -Wall -Wextra -Werror)
 
 add_executable(ApkZipUnitTest ${CMAKE_CURRENT_SOURCE_DIR}/../tests/apk/ApkZipUnit.cpp)
 target_link_libraries(ApkZipUnitTest PRIVATE ApkImpl PkgConfig::ZLIB)
+target_include_directories(ApkZipUnitTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/androidfw_c)
 target_compile_options(ApkZipUnitTest PRIVATE -Werror)
 
 add_library(ArtRuntime STATIC
@@ -751,6 +752,10 @@ set_tests_properties(pacing-gate PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 400)
 add_test(NAME strict-gate
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../tools/run-strict-gate.sh ${CMAKE_BINARY_DIR})
 set_tests_properties(strict-gate PROPERTIES SKIP_RETURN_CODE 77)
+
+add_test(NAME webview-gate
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../tools/run-webview-gate.sh $<TARGET_FILE:acl> ${CMAKE_BINARY_DIR}/tests/webview/webview.apk)
+set_tests_properties(webview-gate PROPERTIES SKIP_RETURN_CODE 77)
 
 add_test(NAME framework-java
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../tools/run-framework-tests.sh ${CMAKE_BINARY_DIR})

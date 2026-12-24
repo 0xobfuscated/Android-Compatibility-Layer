@@ -21,12 +21,13 @@ namespace GuestSyscall
     inline constexpr uint32_t SYSCALL_SCHED_GET_AFFINITY = 123;
     inline constexpr uint32_t SYSCALL_SCHED_SET_AFFINITY = 122;
     inline constexpr uint32_t SYSCALL_PROTECT_MEMORY = 226;
-    inline constexpr uint32_t SYSCALL_RESERVED_TIMER = 115;
+    inline constexpr uint32_t SYSCALL_CLOCK_NANOSLEEP = 115;
     inline constexpr uint32_t SYSCALL_TRUNCATE_DESCRIPTOR = 46;
     inline constexpr uint32_t SYSCALL_ALLOCATE_FILE_SPACE = 47;
     inline constexpr uint32_t SYSCALL_SYNCHRONIZE_DESCRIPTOR = 82;
     inline constexpr uint32_t SYSCALL_SYNCHRONIZE_DESCRIPTOR_DATA = 83;
     inline constexpr uint32_t SYSCALL_GET_CPU = 168;
+    inline constexpr uint32_t SYSCALL_PROCESS_CONTROL = 167;
     inline constexpr uint32_t SYSCALL_GET_PARENT_PROCESS_ID = 173;
     inline constexpr uint32_t SYSCALL_GET_EFFECTIVE_USER_ID = 175;
     inline constexpr uint32_t SYSCALL_GET_GROUP_ID = 176;
@@ -52,6 +53,9 @@ namespace GuestSyscall
 
     using MemoryProtector = int (*)(void* context, uint64_t address, uint64_t length, int32_t protection);
     void SetMemoryProtector(MemoryProtector protector, void* context);
+
+    using SystemCallHandler = bool (*)(uint32_t number, GuestState::Registers& registers);
+    void SetSystemCallHandler(SystemCallHandler handler);
 
     const char* SyscallName(uint32_t number);
     const char* ResultName(Result result);

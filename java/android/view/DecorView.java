@@ -1,7 +1,6 @@
 package android.view;
 
 import android.content.Context;
-import android.graphics.Canvas;
 
 public class DecorView extends ViewGroup
 {
@@ -14,7 +13,7 @@ public class DecorView extends ViewGroup
     {
         super(context);
 
-        mContentParent = new ContentFrame(context);
+        mContentParent = new android.widget.FrameLayout(context);
         mContentParent.setId(Window.ID_ANDROID_CONTENT);
         addView(mContentParent, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
     }
@@ -22,6 +21,17 @@ public class DecorView extends ViewGroup
     void attachWindow(Window window)
     {
         mWindow = window;
+    }
+
+    @Override
+    protected void onAttachedToWindow()
+    {
+        super.onAttachedToWindow();
+
+        if (mWindow instanceof RuntimeWindow)
+        {
+            ((RuntimeWindow)mWindow).applyWindowBackground();
+        }
     }
 
     public Window getWindow()
@@ -146,79 +156,6 @@ public class DecorView extends ViewGroup
             View child = getChildAt(index);
             if (child.getVisibility() == GONE || child == mActionBarView) continue;
             child.layout(0, contentTop, width, height);
-        }
-    }
-
-    private static final class ContentFrame extends ViewGroup
-    {
-        ContentFrame(Context context)
-        {
-            super(context);
-        }
-
-        @Override
-        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec)
-        {
-            int widthMode = MeasureSpec.getMode(widthMeasureSpec);
-            int heightMode = MeasureSpec.getMode(heightMeasureSpec);
-            int width = MeasureSpec.getSize(widthMeasureSpec);
-            int height = MeasureSpec.getSize(heightMeasureSpec);
-
-            int horizontal = getPaddingLeft() + getPaddingRight();
-            int vertical = getPaddingTop() + getPaddingBottom();
-
-            int innerWidth = Math.max(width - horizontal, 0);
-            int innerHeight = Math.max(height - vertical, 0);
-
-            measureChildren(MeasureSpec.makeMeasureSpec(innerWidth, widthMode), MeasureSpec.makeMeasureSpec(innerHeight, heightMode));
-
-            int widest = 0;
-            int tallest = 0;
-
-            for (int index = 0; index < getChildCount(); index++)
-            {
-                View child = getChildAt(index);
-                if (child.getVisibility() == GONE) continue;
-
-                widest = Math.max(widest, child.getMeasuredWidth());
-                tallest = Math.max(tallest, child.getMeasuredHeight());
-            }
-
-            int measuredWidth = widthMode == MeasureSpec.EXACTLY ? width : widest + horizontal;
-            int measuredHeight = heightMode == MeasureSpec.EXACTLY ? height : tallest + vertical;
-
-            if (widthMode == MeasureSpec.AT_MOST) measuredWidth = Math.min(measuredWidth, width);
-            if (heightMode == MeasureSpec.AT_MOST) measuredHeight = Math.min(measuredHeight, height);
-
-            setMeasuredDimension(measuredWidth, measuredHeight);
-        }
-
-        @Override
-        protected void onLayout(boolean changed, int left, int top, int right, int bottom)
-        {
-            int innerLeft = getPaddingLeft();
-            int innerTop = getPaddingTop();
-            int width = Math.max(right - left - innerLeft - getPaddingRight(), 0);
-            int height = Math.max(bottom - top - innerTop - getPaddingBottom(), 0);
-
-            for (int index = 0; index < getChildCount(); index++)
-            {
-                View child = getChildAt(index);
-                if (child.getVisibility() == GONE) continue;
-
-                int childWidth = child.getMeasuredWidth();
-                int childHeight = child.getMeasuredHeight();
-                if (childWidth <= 0) childWidth = width;
-                if (childHeight <= 0) childHeight = height;
-
-                child.layout(innerLeft, innerTop, innerLeft + childWidth, innerTop + childHeight);
-            }
-        }
-
-        @Override
-        protected void dispatchDraw(Canvas canvas)
-        {
-            super.dispatchDraw(canvas);
         }
     }
 }

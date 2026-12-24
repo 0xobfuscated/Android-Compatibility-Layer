@@ -115,6 +115,8 @@ extern "C"
 
     AndroidfwXmlEvent AndroidfwXmlNext(AndroidfwXml* xml);
     int AndroidfwXmlElementName(AndroidfwXml* xml, char* out, int outSize);
+    int AndroidfwXmlElementNamespace(AndroidfwXml* xml, char* out, int outSize);
+    int AndroidfwXmlText(AndroidfwXml* xml, char* out, int outSize);
 
     int AndroidfwXmlAttributeCount(AndroidfwXml* xml);
     uint32_t AndroidfwXmlAttributeResourceId(AndroidfwXml* xml, int index);

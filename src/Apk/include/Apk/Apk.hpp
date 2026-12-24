@@ -112,6 +112,7 @@ namespace Apk
     {
         std::string className;
         std::string authorities;
+        uint32_t authoritiesResource = 0;
         std::vector<MetaDataEntry> metaData;
         bool exported = false;
         bool directBootAware = false;
@@ -193,6 +194,7 @@ namespace Apk
         std::vector<std::string> nativeAbis;
         std::vector<std::string> splitPaths;
         std::vector<std::string> splitNames;
+        std::vector<Package> splitArchives;
         Manifest manifest;
     };
 
@@ -207,6 +209,9 @@ namespace Apk
                           Package& package);
     Result ReadSplitName(const std::string& path, std::string& splitName);
     Result DiscoverSplits(const std::string& basePath, std::vector<std::string>& splitPaths);
+    void RemoveOtherSplits(const std::string& basePath, const std::vector<std::string>& kept);
+    Result UnpackBundle(const std::string& bundlePath, const std::string& destinationDirectory, std::string& basePath,
+                        std::vector<std::string>& splitPaths);
     void Close(Package& package);
 
     Result OpenAsset(const Package& package, const std::string& path, Asset& asset);

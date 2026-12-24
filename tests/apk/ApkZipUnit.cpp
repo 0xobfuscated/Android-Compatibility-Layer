@@ -10,6 +10,7 @@
 #include <zlib.h>
 
 #include "Apk/Apk.hpp"
+#include "AndroidfwC.h"
 
 static int gFailures = 0;
 static std::string gWorkDirectory;
@@ -207,6 +208,23 @@ static void TestEnumeration()
     const Apk::Entry& deflated = package.entries[(size_t)Apk::FindEntry(package, "lib/arm64-v8a/libacl.so")];
     Check(deflated.compressionMethod == Apk::COMPRESSION_DEFLATE, "a deflated entry reports COMPRESSION_DEFLATE");
     Check(deflated.uncompressedSize == 14, "a deflated entry reports its uncompressed size, not its compressed one");
+
+    Apk::Close(package);
+}
+
+static void TestAssetListing()
+{
+    Apk::Package package;
+    Apk::Result result = EnumerateOf("listing.zip",
+                                     {MakeEntry("assets/toml/root.ui", "a", false), MakeEntry("assets/toml/shop/tab.ui", "b", true)},
+                                     package);
+    CheckResult(result, Apk::Result::Ok, "an archive with nested assets enumerates");
+
+    package.assetsHandle = AndroidfwApkLoad(nullptr, package.path.c_str());
+
+    std::vector<std::string> names;
+    CheckResult(Apk::ListAssets(package, "toml", names), Apk::Result::Ok, "an asset folder lists");
+    Check(names.size() == 2 && names[0] == "root.ui" && names[1] == "shop", "a folder lists its files and its subfolders");
 
     Apk::Close(package);
 }
@@ -647,6 +665,7 @@ int main(int argc, char** argv)
     TestSafeNames();
     TestPreferredOrientation();
     TestEnumeration();
+    TestAssetListing();
     TestDexOrdinals();
     TestDataOffsets();
     TestAbiSelection();

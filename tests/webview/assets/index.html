@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>asset page</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1>Hello from a WebView</h1>
+<p id="answer">waiting</p>
+<a href="app://tapped">tap anywhere</a>
+<script>
+var sum = Bridge.add(2, 3);
+document.getElementById("answer").textContent = "2 + 3 = " + sum + " from Java";
+Bridge.report(sum);
+setTimeout(function() { location.href = "app://tapped"; }, 500);
+</script>
+</body>
+</html>

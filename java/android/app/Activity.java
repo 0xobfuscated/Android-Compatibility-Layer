@@ -68,8 +68,10 @@ public class Activity extends ContextThemeWrapper implements LayoutInflater.Fact
     {
         attachBaseContext(context);
         mApplication = application;
-        mWindow = new RuntimeWindow(context);
+        mWindow = new RuntimeWindow(this);
         mWindow.setCallback(this);
+        getLayoutInflater().setPrivateFactory(this);
+        mWindow.getLayoutInflater().setPrivateFactory(this);
     }
 
     @Override
@@ -161,6 +163,27 @@ public class Activity extends ContextThemeWrapper implements LayoutInflater.Fact
     public Window getWindow()
     {
         return mWindow;
+    }
+
+    public android.window.SplashScreen getSplashScreen()
+    {
+        return new android.window.SplashScreen()
+        {
+            @Override
+            public void setOnExitAnimationListener(OnExitAnimationListener listener)
+            {
+            }
+
+            @Override
+            public void clearOnExitAnimationListener()
+            {
+            }
+
+            @Override
+            public void setSplashScreenTheme(int themeId)
+            {
+            }
+        };
     }
 
     public View getCurrentFocus()
@@ -968,6 +991,11 @@ public class Activity extends ContextThemeWrapper implements LayoutInflater.Fact
     public CharSequence getTitle()
     {
         return mTitle;
+    }
+
+    public void setTitle(int titleId)
+    {
+        setTitle(getText(titleId));
     }
 
     public void setTitle(CharSequence title)

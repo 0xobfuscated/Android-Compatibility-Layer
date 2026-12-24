@@ -254,7 +254,18 @@ public abstract class LayoutInflater
 
             if ("fragment".equals(name))
             {
-                inflateFragment(parser, group);
+                AttributeSet attributes = asAttributeSet(parser);
+                View fragmentView = tryCreateView(group, name, context, attributes);
+                if (fragmentView == null)
+                {
+                    inflateFragment(parser, group);
+                }
+                else
+                {
+                    group.addView(fragmentView, group.generateLayoutParams(attributes));
+                    skipTag(parser);
+                }
+
                 continue;
             }
 

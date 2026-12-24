@@ -311,6 +311,25 @@ static jstring BootstrapPackageName(JNIEnv* env, jclass)
     return MakeString(env, gPackage->manifest.packageName);
 }
 
+static jint BootstrapLabelResource(JNIEnv*, jclass)
+{
+    if (!gPackage)
+    {
+        return 0;
+    }
+
+    return static_cast<jint>(gPackage->manifest.labelResource);
+}
+
+static jstring BootstrapLabel(JNIEnv* env, jclass)
+{
+    if (!gPackage || gPackage->manifest.applicationLabel.empty())
+    {
+        return nullptr;
+    }
+    return MakeString(env, gPackage->manifest.applicationLabel);
+}
+
 static jstring BootstrapApplicationClassName(JNIEnv* env, jclass)
 {
     if (!gPackage) return nullptr;
@@ -481,6 +500,16 @@ static jstring BootstrapProviderAuthority(JNIEnv* env, jclass, jint index)
     return MakeString(env, provider->authorities);
 }
 
+static jboolean BootstrapProviderExported(JNIEnv*, jclass, jint index)
+{
+    const Apk::ProviderInfo* provider = ProviderAt(index);
+    if (provider && provider->exported)
+    {
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+}
+
 static jboolean BootstrapProviderDirectBootAware(JNIEnv*, jclass, jint index)
 {
     const Apk::ProviderInfo* provider = ProviderAt(index);
@@ -644,6 +673,8 @@ static const JNINativeMethod NOTIFICATION_STORE_METHODS[] = {
 static const JNINativeMethod BOOTSTRAP_METHODS[] = {
     {"nativePackageName", "()Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapPackageName)},
     {"nativeApplicationClassName", "()Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapApplicationClassName)},
+    {"nativeLabelResource", "()I", reinterpret_cast<void*>(&BootstrapLabelResource)},
+    {"nativeLabel", "()Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapLabel)},
     {"nativeAppComponentFactory", "()Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapAppComponentFactory)},
     {"nativeSignatureCount", "()I", reinterpret_cast<void*>(&BootstrapSignatureCount)},
     {"nativeSignatureAt", "(I)[B", reinterpret_cast<void*>(&BootstrapSignatureAt)},
@@ -665,6 +696,7 @@ static const JNINativeMethod BOOTSTRAP_METHODS[] = {
     {"nativeProviderCount", "()I", reinterpret_cast<void*>(&BootstrapProviderCount)},
     {"nativeProviderClassName", "(I)Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapProviderClassName)},
     {"nativeProviderAuthority", "(I)Ljava/lang/String;", reinterpret_cast<void*>(&BootstrapProviderAuthority)},
+    {"nativeProviderExported", "(I)Z", reinterpret_cast<void*>(&BootstrapProviderExported)},
     {"nativeProviderDirectBootAware", "(I)Z", reinterpret_cast<void*>(&BootstrapProviderDirectBootAware)},
     {"nativeProviderGrantUriPermissions", "(I)Z", reinterpret_cast<void*>(&BootstrapProviderGrantUriPermissions)},
     {"nativeProviderEnabled", "(I)Z", reinterpret_cast<void*>(&BootstrapProviderEnabled)},

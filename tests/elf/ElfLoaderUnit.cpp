@@ -214,8 +214,19 @@ static void CheckLibcModule()
         return;
     }
 
+    GuestRuntime::RegisterPlatformProxies(instance);
+
     std::vector<GuestRuntime::Module> modules;
     GuestRuntime::DescribeModules(instance, modules);
+
+    int executables = 0;
+    for (const auto& module : modules)
+    {
+        if (module.path == GuestRuntime::PROGRAM_PATH || module.path == GuestRuntime::LINKER_PATH)
+        {
+            executables += 1;
+        }
+    }
 
     bool described = false;
     if (!modules.empty() && modules.back().path == GuestRuntime::LIBC_PATH)
@@ -230,6 +241,16 @@ static void CheckLibcModule()
     }
 
     GuestRuntime::Destroy(instance);
+
+    if (executables == 2)
+    {
+        printf("PASS the program and its linker are listed as modules\n");
+    }
+    else
+    {
+        printf("FAIL the program and its linker are not listed as modules\n");
+        failures += 1;
+    }
 
     if (described)
     {

@@ -100,6 +100,15 @@ static void TestBoundsAndTranslate()
     Rasterizer::DrawRect(canvas, Rasterizer::Rect{0, 0, 4, 4}, 0xFF010203u);
     Check("translate offsets drawing", Rasterizer::PixelAt(surface, 4, 4) == 0xFF010203u && Rasterizer::PixelAt(surface, 3, 3) == 0u);
 
+    Rasterizer::Transform fractional;
+    fractional.translateX = 1.0f;
+    fractional.translateY = 1.6f;
+    int32_t beforeX = Rasterizer::CurrentState(canvas).translateX;
+    int32_t beforeY = Rasterizer::CurrentState(canvas).translateY;
+    Rasterizer::Concat(canvas, fractional);
+    Check("a fractional matrix move also moves pixel-offset drawing",
+          Rasterizer::CurrentState(canvas).translateX == beforeX + 1 && Rasterizer::CurrentState(canvas).translateY == beforeY + 2);
+
     Check("state stack underflow is reported", Rasterizer::Restore(canvas) == Rasterizer::Result::StateStackUnderflow);
 
     Rasterizer::DestroySurface(surface);

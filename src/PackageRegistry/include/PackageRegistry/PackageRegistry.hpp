@@ -46,8 +46,8 @@ namespace PackageRegistry
 
     Result Save(const std::string& indexPath, const std::vector<Entry>& entries);
 
-    Result Install(const std::string& apkPath, const std::string& dataRoot, const std::string& frameworkResources,
-                   std::vector<Entry>& entries, Entry& installed);
+    Result Install(const std::string& apkPath, const std::vector<std::string>& splitPaths, const std::string& dataRoot,
+                   const std::string& frameworkResources, std::vector<Entry>& entries, Entry& installed);
 
     Result Uninstall(const std::string& packageName, const std::string& dataRoot, std::vector<Entry>& entries, bool keepData);
 

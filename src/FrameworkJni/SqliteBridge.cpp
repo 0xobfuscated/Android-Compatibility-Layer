@@ -191,11 +191,17 @@ static jstring SqliteColumnString(JNIEnv* env, jclass, jlong statement, jint ind
 static jbyteArray SqliteColumnBlob(JNIEnv* env, jclass, jlong statement, jint index)
 {
     sqlite3_stmt* prepared = StatementOf(statement);
-    if (!prepared) return nullptr;
+    if (!prepared || sqlite3_column_type(prepared, index) == SQLITE_NULL)
+    {
+        return nullptr;
+    }
 
     const void* bytes = sqlite3_column_blob(prepared, index);
     int length = sqlite3_column_bytes(prepared, index);
-    if (!bytes || length < 0) return nullptr;
+    if (length < 0 || (!bytes && length > 0))
+    {
+        return nullptr;
+    }
 
     jbyteArray copied = env->NewByteArray(length);
     if (!copied) return nullptr;

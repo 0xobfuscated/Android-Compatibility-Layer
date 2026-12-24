@@ -43,6 +43,22 @@ add_custom_command(
 
 add_custom_target(ViewTransformApk ALL DEPENDS ${VIEWTRANSFORM_APK})
 
+set(WEBVIEW_APK ${CMAKE_CURRENT_BINARY_DIR}/webview/webview.apk)
+file(GLOB_RECURSE WEBVIEW_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/webview/src/*.java
+                                                   ${CMAKE_CURRENT_SOURCE_DIR}/webview/assets/*)
+
+add_custom_command(
+    OUTPUT ${WEBVIEW_APK}
+    COMMAND ${FIXTURE_ENV} ${CMAKE_SOURCE_DIR}/tools/build-fixture-apk.sh ${CMAKE_CURRENT_SOURCE_DIR}/webview ${WEBVIEW_APK}
+    DEPENDS ${WEBVIEW_SOURCES}
+            ${CMAKE_CURRENT_SOURCE_DIR}/webview/AndroidManifest.xml
+            ${CMAKE_SOURCE_DIR}/tools/build-fixture-apk.sh
+    COMMENT "Building webview.apk"
+    VERBATIM
+)
+
+add_custom_target(WebViewApk ALL DEPENDS ${WEBVIEW_APK})
+
 set(STRICT_APK ${CMAKE_CURRENT_BINARY_DIR}/strict/strict.apk)
 file(GLOB_RECURSE STRICT_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/strict/src/*.java)
 

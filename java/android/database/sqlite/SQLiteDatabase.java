@@ -397,6 +397,29 @@ public final class SQLiteDatabase extends SQLiteClosable
 
     public void execSQL(String sql) throws SQLException
     {
+        int type = android.database.DatabaseUtils.getSqlStatementType(sql);
+
+        if (type == android.database.DatabaseUtils.STATEMENT_BEGIN)
+        {
+            beginTransaction();
+        }
+        else if (type == android.database.DatabaseUtils.STATEMENT_COMMIT)
+        {
+            setTransactionSuccessful();
+            endTransaction();
+        }
+        else if (type == android.database.DatabaseUtils.STATEMENT_ABORT && !sql.toUpperCase(java.util.Locale.ROOT).contains(" TO "))
+        {
+            endTransaction();
+        }
+        else
+        {
+            executeDirectly(sql);
+        }
+    }
+
+    private void executeDirectly(String sql) throws SQLException
+    {
         checkOpen();
 
         int outcome = Sqlite.nativeExec(mHandle, sql);
@@ -703,7 +726,10 @@ public final class SQLiteDatabase extends SQLiteClosable
         checkOpen();
 
         boolean outermost = mTransactions.isEmpty();
-        if (outermost) execSQL(beginSql);
+        if (outermost)
+        {
+            executeDirectly(beginSql);
+        }
 
         try
         {
@@ -711,7 +737,10 @@ public final class SQLiteDatabase extends SQLiteClosable
         }
         catch (RuntimeException failure)
         {
-            if (outermost) execSQL("ROLLBACK");
+            if (outermost)
+            {
+                executeDirectly("ROLLBACK");
+            }
             throw failure;
         }
 
@@ -761,7 +790,14 @@ public final class SQLiteDatabase extends SQLiteClosable
         }
         else if (isOpen())
         {
-            execSQL(successful ? "COMMIT" : "ROLLBACK");
+            if (successful)
+            {
+                executeDirectly("COMMIT");
+            }
+            else
+            {
+                executeDirectly("ROLLBACK");
+            }
         }
 
         if (listenerFailure != null) throw listenerFailure;

@@ -69,6 +69,61 @@ void VectorTests::BitCounting(VectorHarness::State& state)
     state.general[1] = reversedBits;
 }
 
+void VectorTests::AddNarrowHigh(VectorHarness::State& state)
+{
+    uint64_t added = 0;
+    uint64_t rounded = 0;
+    asm volatile("dup v1.4s, %w2\n\t"
+                 "dup v2.4s, %w3\n\t"
+                 "addhn v0.4h, v1.4s, v2.4s\n\t"
+                 "raddhn v3.4h, v1.4s, v2.4s\n\t"
+                 "fmov %0, d0\n\t"
+                 "fmov %1, d3"
+                 : "=&r"(added), "=&r"(rounded)
+                 : "r"(0x12347000u), "r"(0x00001000u)
+                 : "v0", "v1", "v2", "v3");
+    state.general[0] = added;
+    state.general[1] = rounded;
+}
+
+void VectorTests::ShiftInsert(VectorHarness::State& state)
+{
+    uint64_t left = 0;
+    uint64_t right = 0;
+    asm volatile("dup v0.4s, %w2\n\t"
+                 "dup v1.4s, %w2\n\t"
+                 "dup v2.4s, %w3\n\t"
+                 "sli v0.4s, v2.4s, #25\n\t"
+                 "sri v1.4s, v2.4s, #7\n\t"
+                 "fmov %0, d0\n\t"
+                 "fmov %1, d1"
+                 : "=&r"(left), "=&r"(right)
+                 : "r"(0x89ABCDEFu), "r"(0x13579BDFu)
+                 : "v0", "v1", "v2");
+    state.general[0] = left;
+    state.general[1] = right;
+}
+
+void VectorTests::VectorBitReversal(VectorHarness::State& state)
+{
+    uint64_t narrow = 0;
+    uint64_t wideLow = 0;
+    uint64_t wideHigh = 0;
+    asm volatile("fmov d0, %3\n\t"
+                 "dup v1.2d, %3\n\t"
+                 "rbit v0.8b, v0.8b\n\t"
+                 "rbit v1.16b, v1.16b\n\t"
+                 "fmov %0, d0\n\t"
+                 "fmov %1, d1\n\t"
+                 "umov %2, v1.d[1]"
+                 : "=&r"(narrow), "=&r"(wideLow), "=&r"(wideHigh)
+                 : "r"(0x0123456789ABCDEFull)
+                 : "v0", "v1");
+    state.general[0] = narrow;
+    state.general[1] = wideLow;
+    state.general[2] = wideHigh;
+}
+
 void VectorTests::ByteReversal(VectorHarness::State& state)
 {
     uint64_t rev64 = 0;
@@ -403,6 +458,9 @@ const VectorHarness::TestCase VectorHarness::TEST_CASES[] = {
     {"shift_family", VectorTests::ShiftFamily},
     {"bit_counting", VectorTests::BitCounting},
     {"byte_reversal", VectorTests::ByteReversal},
+    {"add_narrow_high", VectorTests::AddNarrowHigh},
+    {"vector_bit_reversal", VectorTests::VectorBitReversal},
+    {"shift_insert", VectorTests::ShiftInsert},
     {"conditional_select", VectorTests::ConditionalSelect},
     {"multiply_high", VectorTests::MultiplyHigh},
     {"divide_by_zero", VectorTests::DivideByZero},

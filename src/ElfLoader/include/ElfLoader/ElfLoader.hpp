@@ -150,6 +150,8 @@ namespace ElfLoader
         std::vector<Library> loaded;
         uint64_t staticTlsBytes = STATIC_TLS_RESERVED_BYTES;
         uint32_t nextModuleId = 0;
+        uint32_t loadDepth = 0;
+        uint32_t loadGroupModuleId = 0;
     };
 
     Result CreateNamespace(const Configuration& configuration, Namespace& libraryNamespace);

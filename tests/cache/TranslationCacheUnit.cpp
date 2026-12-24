@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include <unistd.h>
+#include <utime.h>
 #include <vector>
 
 #include "TranslationCache/TranslationCache.hpp"
@@ -143,7 +144,9 @@ int main(int argc, char** argv)
 
     std::string abandoned = configuration.root + "/" + keyA + ".building.4194304.0.o";
     WriteFile(abandoned, object);
-    std::string live = configuration.root + "/" + keyA + ".building." + std::to_string((long)getpid()) + ".0.o";
+    struct utimbuf longAgo = {};
+    utime(abandoned.c_str(), &longAgo);
+    std::string live = configuration.root + "/" + keyA + ".building." + TranslationCache::ScratchToken() + ".0.o";
     WriteFile(live, object);
 
     uint64_t removed = 0;

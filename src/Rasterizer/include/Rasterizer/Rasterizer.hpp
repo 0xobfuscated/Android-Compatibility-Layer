@@ -254,6 +254,7 @@ namespace Rasterizer
     uint32_t PixelAt(const Surface& surface, uint32_t x, uint32_t y);
     bool IsEmpty(const Rect& rect);
     Rect Intersect(const Rect& first, const Rect& second);
+    Rect MapBounds(const Transform& transform, const Rect& bounds);
 
     const char* ResultName(Result result);
 }

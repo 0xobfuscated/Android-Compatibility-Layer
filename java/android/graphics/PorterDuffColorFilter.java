@@ -42,9 +42,13 @@ public class PorterDuffColorFilter extends ColorFilter
         switch (mMode)
         {
             case SRC:
+                return mColor;
+
             case SRC_IN:
+                return blendSourceIn(mColor, source);
+
             case SRC_ATOP:
-                return (source & 0xFF000000) | (mColor & 0x00FFFFFF);
+                return blendSourceAtop(mColor, source);
 
             case MULTIPLY:
                 return Color.argb(Color.alpha(source), Color.red(source) * Color.red(mColor) / 255,

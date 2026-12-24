@@ -5,6 +5,7 @@
 #include "GuestSync/GuestSync.hpp"
 #include "GuestSyscall/GuestSyscall.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -19,8 +20,11 @@
 #include <ctime>
 #include <cwchar>
 #include <cwctype>
+#include <dirent.h>
 #include <elf.h>
+#include <fcntl.h>
 #include <locale.h>
+#include <malloc.h>
 #include <map>
 #include <netdb.h>
 #include <sched.h>
@@ -32,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 #include <mutex>
 #include <pthread.h>
@@ -315,7 +320,8 @@ static AbiBridge::Result FreeAddressHandler(void*, GuestState::Registers& regist
     return AbiBridge::Result::Ok;
 }
 
-static GuestLibc::Result MarshalVarargs(const GuestLibc::FormatPlan& plan, GuestVarargs& source, MarshalledCall& call)
+static GuestLibc::Result MarshalVarargs(const GuestLibc::FormatPlan& plan, GuestVarargs& source, MarshalledCall& call,
+                                        char* printedFormat = nullptr)
 {
     int generalUsed = 0;
     int vectorUsed = 0;
@@ -340,6 +346,12 @@ static GuestLibc::Result MarshalVarargs(const GuestLibc::FormatPlan& plan, Guest
         }
 
         uint64_t value = NextInteger(source);
+        if (printedFormat && value == 0 && conversionClass == GuestLibc::ConversionClass::Pointer)
+        {
+            printedFormat[plan.letterOffsets[index]] = 's';
+            value = (uint64_t)(uintptr_t)"0x0";
+        }
+
         if (generalUsed < HOST_INTEGER_ARGUMENT_SLOTS)
         {
             call.save.general[generalUsed] = value;
@@ -569,6 +581,7 @@ GuestLibc::Result GuestLibc::ParseFormat(const char* format, FormatPlan& plan)
         if (conversionClass == ConversionClass::LongDouble) return Result::BadFormat;
 
         plan.conversions[plan.conversionCount] = conversionClass;
+        plan.letterOffsets[plan.conversionCount] = (uint32_t)(cursor - format);
         plan.conversionCount += 1;
 
         if (conversionClass == ConversionClass::Double)
@@ -636,7 +649,7 @@ static AbiBridge::Result FormatCall(GuestState::Registers& registers, const Gues
     }
 
     MarshalledCall call;
-    GuestLibc::Result marshalled = MarshalVarargs(plan, source, call);
+    GuestLibc::Result marshalled = MarshalVarargs(plan, source, call, format.data());
     if (marshalled != GuestLibc::Result::Ok) return AbiBridge::Result::MalformedArguments;
 
     std::vector<char> buffer((size_t)FORMAT_BUFFER_BYTES);
@@ -1094,6 +1107,11 @@ static int GuestGuardAcquire(uint8_t* guard)
     if (*guard != 0) return 0;
 
     return 1;
+}
+
+static int32_t GuestDeviceApiLevel()
+{
+    return atoi(Platform::DECLARED_SDK);
 }
 
 static void GuestGuardRelease(uint8_t* guard)
@@ -2004,6 +2022,46 @@ static AbiBridge::Result ThreadLocalGetHandler(void*, GuestState::Registers& reg
     return AbiBridge::Result::Ok;
 }
 
+static constexpr uint64_t CLEANUP_ROUTINE_OFFSET = 8;
+static constexpr uint64_t CLEANUP_ARGUMENT_OFFSET = 16;
+
+static AbiBridge::Result CleanupPushHandler(void*, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    uint64_t record = registers.general[0];
+    uint64_t routine = registers.general[1];
+    uint64_t argument = registers.general[2];
+
+    if (!memory.Write(memory.context, (GuestState::GuestAddress)(record + CLEANUP_ROUTINE_OFFSET), &routine, sizeof(routine)) ||
+        !memory.Write(memory.context, (GuestState::GuestAddress)(record + CLEANUP_ARGUMENT_OFFSET), &argument, sizeof(argument)))
+    {
+        return AbiBridge::Result::MalformedArguments;
+    }
+
+    return AbiBridge::Result::Ok;
+}
+
+static AbiBridge::Result CleanupPopHandler(void*, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    uint64_t record = registers.general[0];
+    if ((int32_t)registers.general[1] == 0)
+    {
+        return AbiBridge::Result::Ok;
+    }
+
+    uint64_t routine = 0;
+    uint64_t argument = 0;
+
+    if (!memory.Read(memory.context, (GuestState::GuestAddress)(record + CLEANUP_ROUTINE_OFFSET), &routine, sizeof(routine)) ||
+        !memory.Read(memory.context, (GuestState::GuestAddress)(record + CLEANUP_ARGUMENT_OFFSET), &argument, sizeof(argument)))
+    {
+        return AbiBridge::Result::MalformedArguments;
+    }
+
+    uint64_t returned = 0;
+    GuestRuntime::CallGuestOnCurrentThread((GuestState::GuestAddress)routine, &argument, 1, returned);
+    return AbiBridge::Result::Ok;
+}
+
 static AbiBridge::Result PthreadJoinHandler(void* context, GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
 {
     GuestRuntime::Instance* instance = (GuestRuntime::Instance*)context;
@@ -2232,9 +2290,10 @@ void GuestLibc::SetEnvironmentValue(const std::string& name, const std::string& 
 }
 
 void GuestLibc::DescribeAndroidEnvironment(const std::string& dataDirectory, const std::string& externalDirectory,
-                                           const std::string& packageName)
+                                           const std::string& packageName, const char* fontDirectory)
 {
-    HostBridge::MapAndroidTree(dataDirectory.c_str(), externalDirectory.c_str(), ANDROID_SYSTEM_DIRECTORY, packageName.c_str());
+    HostBridge::MapAndroidTree(dataDirectory.c_str(), externalDirectory.c_str(), ANDROID_SYSTEM_DIRECTORY, packageName.c_str(),
+                               fontDirectory);
     if (!packageName.empty()) HostBridge::SetProgramName(packageName.c_str());
 
     SetEnvironmentValue("ANDROID_BOOTLOGO", "1");
@@ -3117,7 +3176,7 @@ static AbiBridge::Result ScanStringHandler(void* context, GuestState::Registers&
     std::string input;
     std::string format;
 
-    if (!ReadGuestString(memory, registers.general[0], GuestLibc::MAX_FORMAT_LENGTH, input) ||
+    if (!ReadGuestString(memory, registers.general[0], GuestLibc::MAX_SCAN_INPUT_LENGTH, input) ||
         !ReadGuestString(memory, registers.general[1], GuestLibc::MAX_FORMAT_LENGTH, format))
     {
         return AbiBridge::Result::MalformedArguments;
@@ -3141,7 +3200,7 @@ static AbiBridge::Result ScanArgumentListHandler(void* context, GuestState::Regi
     std::string input;
     std::string format;
 
-    if (!ReadGuestString(memory, registers.general[0], GuestLibc::MAX_FORMAT_LENGTH, input) ||
+    if (!ReadGuestString(memory, registers.general[0], GuestLibc::MAX_SCAN_INPUT_LENGTH, input) ||
         !ReadGuestString(memory, registers.general[1], GuestLibc::MAX_FORMAT_LENGTH, format))
     {
         return AbiBridge::Result::MalformedArguments;
@@ -3336,7 +3395,7 @@ static AbiBridge::Result IteratePhdrHandler(void* context, GuestState::Registers
         uint8_t information[MODULE_INFORMATION_BYTES];
         memset(information, 0, sizeof(information));
 
-        uint64_t name = PublishGuestString(instance, module.path);
+        uint64_t name = PublishGuestString(instance, HostBridge::AndroidLibraryPath(module.path));
         uint16_t count = (uint16_t)module.programHeaderCount;
 
         memcpy(information + MODULE_INFORMATION_ADDRESS, &module.loadBias, sizeof(module.loadBias));
@@ -3554,7 +3613,7 @@ static AbiBridge::Result DescribeAddressHandler(void* context, GuestState::Regis
         }
     }
 
-    uint64_t entry[4] = {PublishGuestString(instance, description.path), description.moduleBase, 0, 0};
+    uint64_t entry[4] = {PublishGuestString(instance, HostBridge::AndroidLibraryPath(description.path)), description.moduleBase, 0, 0};
 
     if (!description.symbolName.empty())
     {
@@ -3573,12 +3632,23 @@ static void InvalidateGuestCode(void* context, uint64_t address, uint64_t length
     GuestRuntime::InvalidateBlocks(*(GuestRuntime::Instance*)context, (GuestState::GuestAddress)address, length);
 }
 
+static bool PlaceAtHint(void* context, uint64_t address, uint64_t length, int32_t protection)
+{
+    return GuestRuntime::ClaimFreeImagePages(*(GuestRuntime::Instance*)context, (GuestState::GuestAddress)address, length,
+                                             (protection & PROT_READ) != 0, (protection & PROT_WRITE) != 0,
+                                             (protection & PROT_EXEC) != 0);
+}
+
 static std::string GuestMaps(void* context)
 {
     auto& instance = *(GuestRuntime::Instance*)context;
     std::vector<GuestRuntime::Module> modules;
     GuestRuntime::DescribeModules(instance, modules);
     const auto& memory = GuestRuntime::Memory(instance);
+    std::sort(modules.begin(), modules.end(), [](const GuestRuntime::Module& left, const GuestRuntime::Module& right)
+    {
+        return left.loadBias < right.loadBias;
+    });
     std::string maps;
     for (const auto& module : modules)
     {
@@ -3611,10 +3681,38 @@ static std::string GuestMaps(void* context)
             snprintf(line, sizeof(line), "%012llx-%012llx %s %08llx 00:00 0 ", (unsigned long long)start, (unsigned long long)end,
                      permissions, (unsigned long long)(header.p_offset & ~uint64_t(4095)));
             maps += line;
-            maps += module.path + "\n";
+            maps += HostBridge::AndroidLibraryPath(module.path) + "\n";
         }
     }
     return maps;
+}
+
+static std::string GuestAuxiliaryVector(void* context)
+{
+    auto& instance = *(GuestRuntime::Instance*)context;
+    std::vector<GuestRuntime::Module> modules;
+    GuestRuntime::DescribeModules(instance, modules);
+
+    uint64_t programHeaders = 0;
+    uint64_t programHeaderCount = 0;
+    uint64_t linkerBase = 0;
+    for (const auto& module : modules)
+    {
+        if (module.path == GuestRuntime::PROGRAM_PATH)
+        {
+            programHeaders = module.programHeaderAddress;
+            programHeaderCount = module.programHeaderCount;
+        }
+        if (module.path == GuestRuntime::LINKER_PATH)
+        {
+            linkerBase = module.loadBias;
+        }
+    }
+
+    const uint64_t entries[] = {AT_PHDR, programHeaders, AT_PHENT, sizeof(Elf64_Phdr), AT_PHNUM, programHeaderCount,
+                                AT_BASE, linkerBase, AT_PAGESZ, 4096,
+                                AT_HWCAP, GUEST_HWCAP_FP | GUEST_HWCAP_ASIMD | GUEST_HWCAP_ATOMICS, AT_NULL, 0};
+    return std::string((const char*)entries, sizeof(entries));
 }
 
 static constexpr uint8_t GUEST_CTYPE_UPPER = 0x01;
@@ -3772,6 +3870,209 @@ static bool PublishLibraryData(GuestRuntime::Instance& instance)
            PublishStackGuard(instance) && PublishEnvironment(instance);
 }
 
+static constexpr uint32_t GUEST_CALL_GETCWD = 17;
+static constexpr uint32_t GUEST_CALL_DUP = 23;
+static constexpr uint32_t GUEST_CALL_DUP3 = 24;
+static constexpr uint32_t GUEST_CALL_FCNTL = 25;
+static constexpr uint32_t GUEST_CALL_MKDIRAT = 34;
+static constexpr uint32_t GUEST_CALL_UNLINKAT = 35;
+static constexpr uint32_t GUEST_CALL_RENAMEAT = 38;
+static constexpr uint32_t GUEST_CALL_FACCESSAT = 48;
+static constexpr uint32_t GUEST_CALL_CHDIR = 49;
+static constexpr uint32_t GUEST_CALL_FCHMODAT = 53;
+static constexpr uint32_t GUEST_CALL_OPENAT = 56;
+static constexpr uint32_t GUEST_CALL_CLOSE = 57;
+static constexpr uint32_t GUEST_CALL_PIPE2 = 59;
+static constexpr uint32_t GUEST_CALL_GETDENTS64 = 61;
+static constexpr uint32_t GUEST_CALL_LSEEK = 62;
+static constexpr uint32_t GUEST_CALL_READV = 65;
+static constexpr uint32_t GUEST_CALL_WRITEV = 66;
+static constexpr uint32_t GUEST_CALL_PREAD64 = 67;
+static constexpr uint32_t GUEST_CALL_PWRITE64 = 68;
+static constexpr uint32_t GUEST_CALL_PPOLL = 73;
+static constexpr uint32_t GUEST_CALL_READLINKAT = 78;
+static constexpr uint32_t GUEST_CALL_NEWFSTATAT = 79;
+static constexpr uint32_t GUEST_CALL_FSTAT = 80;
+static constexpr uint32_t GUEST_CALL_NANOSLEEP = 101;
+static constexpr uint32_t GUEST_CALL_SOCKET = 198;
+static constexpr uint32_t GUEST_CALL_SOCKETPAIR = 199;
+static constexpr uint32_t GUEST_CALL_BIND = 200;
+static constexpr uint32_t GUEST_CALL_LISTEN = 201;
+static constexpr uint32_t GUEST_CALL_ACCEPT = 202;
+static constexpr uint32_t GUEST_CALL_CONNECT = 203;
+static constexpr uint32_t GUEST_CALL_GETSOCKNAME = 204;
+static constexpr uint32_t GUEST_CALL_GETPEERNAME = 205;
+static constexpr uint32_t GUEST_CALL_SENDTO = 206;
+static constexpr uint32_t GUEST_CALL_RECVFROM = 207;
+static constexpr uint32_t GUEST_CALL_SETSOCKOPT = 208;
+static constexpr uint32_t GUEST_CALL_GETSOCKOPT = 209;
+static constexpr uint32_t GUEST_CALL_SHUTDOWN = 210;
+static constexpr uint32_t GUEST_CALL_SENDMSG = 211;
+static constexpr uint32_t GUEST_CALL_RECVMSG = 212;
+static constexpr uint32_t GUEST_CALL_ACCEPT4 = 242;
+static constexpr uint32_t GUEST_CALL_RENAMEAT2 = 276;
+static constexpr uint32_t GUEST_CALL_STATX = 291;
+
+static bool SystemCallNeedsNetwork(uint32_t number)
+{
+    return (number >= GUEST_CALL_SOCKET && number <= GUEST_CALL_RECVMSG) || number == GUEST_CALL_ACCEPT4;
+}
+
+bool GuestLibc::ServeSystemCall(uint32_t number, GuestState::Registers& registers)
+{
+    const uint64_t* a = registers.general;
+    int64_t result = -1;
+
+    if (SystemCallNeedsNetwork(number) && !NetworkEnabled())
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EACCES);
+        return true;
+    }
+
+    switch (number)
+    {
+        case GUEST_CALL_GETCWD:
+            if (HostBridge::WorkingDirectory((char*)a[0], a[1]))
+            {
+                result = (int64_t)strlen((char*)a[0]) + 1;
+            }
+            break;
+        case GUEST_CALL_DUP:
+            result = HostBridge::DuplicateDescriptor((int32_t)a[0]);
+            break;
+        case GUEST_CALL_DUP3:
+            result = HostBridge::ReplaceDescriptorWithFlags((int32_t)a[0], (int32_t)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_FCNTL:
+            result = HostBridge::ControlDescriptor((int32_t)a[0], (int32_t)a[1], (int64_t)a[2]);
+            break;
+        case GUEST_CALL_MKDIRAT:
+            result = HostBridge::CreateDirectoryAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_UNLINKAT:
+            result = HostBridge::RemovePathAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_RENAMEAT:
+            result = HostBridge::RenameAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2], (const char*)a[3]);
+            break;
+        case GUEST_CALL_FACCESSAT:
+            result = HostBridge::CheckAccessAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_CHDIR:
+            result = HostBridge::ChangeWorkingDirectory((const char*)a[0]);
+            break;
+        case GUEST_CALL_FCHMODAT:
+            result = HostBridge::ChangeModeAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2], 0);
+            break;
+        case GUEST_CALL_OPENAT:
+            result = HostBridge::OpenFileAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2], (int32_t)a[3]);
+            break;
+        case GUEST_CALL_CLOSE:
+            result = HostBridge::CloseDescriptor((int32_t)a[0]);
+            break;
+        case GUEST_CALL_PIPE2:
+            result = HostBridge::CreatePipeWithFlags((int32_t*)a[0], (int32_t)a[1]);
+            break;
+        case GUEST_CALL_GETDENTS64:
+            result = syscall(SYS_getdents64, (int)a[0], (void*)a[1], (size_t)a[2]);
+            break;
+        case GUEST_CALL_LSEEK:
+            result = HostBridge::SeekDescriptor((int32_t)a[0], (int64_t)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_READV:
+            result = HostBridge::ReadScattered((int32_t)a[0], (const void*)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_WRITEV:
+            result = HostBridge::WriteGathered((int32_t)a[0], (const void*)a[1], (int32_t)a[2]);
+            break;
+        case GUEST_CALL_PREAD64:
+            result = HostBridge::ReadDescriptorAt((int32_t)a[0], (void*)a[1], a[2], (int64_t)a[3]);
+            break;
+        case GUEST_CALL_PWRITE64:
+            result = HostBridge::WriteDescriptorAt((int32_t)a[0], (const void*)a[1], a[2], (int64_t)a[3]);
+            break;
+        case GUEST_CALL_READLINKAT:
+            result = HostBridge::ReadLinkAt((int32_t)a[0], (const char*)a[1], (char*)a[2], a[3]);
+            break;
+        case GUEST_CALL_PPOLL:
+            result = HostBridge::PollDescriptorsUntil((void*)a[0], a[1], (const void*)a[2], (const void*)a[3]);
+            break;
+        case GUEST_CALL_NEWFSTATAT:
+            result = HostBridge::DescribePathAt((int32_t)a[0], (const char*)a[1], (void*)a[2], (int32_t)a[3]);
+            break;
+        case GUEST_CALL_FSTAT:
+            result = HostBridge::DescribeDescriptor((int32_t)a[0], (void*)a[1]);
+            break;
+        case GUEST_CALL_NANOSLEEP:
+            result = nanosleep((const struct timespec*)a[0], (struct timespec*)a[1]);
+            break;
+        case GUEST_CALL_SOCKET:
+            result = socket((int)a[0], (int)a[1], (int)a[2]);
+            break;
+        case GUEST_CALL_SOCKETPAIR:
+            result = socketpair((int)a[0], (int)a[1], (int)a[2], (int*)a[3]);
+            break;
+        case GUEST_CALL_BIND:
+            result = bind((int)a[0], (const struct sockaddr*)a[1], (socklen_t)a[2]);
+            break;
+        case GUEST_CALL_LISTEN:
+            result = listen((int)a[0], (int)a[1]);
+            break;
+        case GUEST_CALL_ACCEPT:
+            result = accept((int)a[0], (struct sockaddr*)a[1], (socklen_t*)a[2]);
+            break;
+        case GUEST_CALL_CONNECT:
+            result = connect((int)a[0], (const struct sockaddr*)a[1], (socklen_t)a[2]);
+            break;
+        case GUEST_CALL_GETSOCKNAME:
+            result = getsockname((int)a[0], (struct sockaddr*)a[1], (socklen_t*)a[2]);
+            break;
+        case GUEST_CALL_GETPEERNAME:
+            result = getpeername((int)a[0], (struct sockaddr*)a[1], (socklen_t*)a[2]);
+            break;
+        case GUEST_CALL_SENDTO:
+            result = sendto((int)a[0], (const void*)a[1], (size_t)a[2], (int)a[3], (const struct sockaddr*)a[4], (socklen_t)a[5]);
+            break;
+        case GUEST_CALL_RECVFROM:
+            result = recvfrom((int)a[0], (void*)a[1], (size_t)a[2], (int)a[3], (struct sockaddr*)a[4], (socklen_t*)a[5]);
+            break;
+        case GUEST_CALL_SETSOCKOPT:
+            result = setsockopt((int)a[0], (int)a[1], (int)a[2], (const void*)a[3], (socklen_t)a[4]);
+            break;
+        case GUEST_CALL_GETSOCKOPT:
+            result = getsockopt((int)a[0], (int)a[1], (int)a[2], (void*)a[3], (socklen_t*)a[4]);
+            break;
+        case GUEST_CALL_SHUTDOWN:
+            result = shutdown((int)a[0], (int)a[1]);
+            break;
+        case GUEST_CALL_SENDMSG:
+            result = sendmsg((int)a[0], (const struct msghdr*)a[1], (int)a[2]);
+            break;
+        case GUEST_CALL_RECVMSG:
+            result = recvmsg((int)a[0], (struct msghdr*)a[1], (int)a[2]);
+            break;
+        case GUEST_CALL_ACCEPT4:
+            result = accept4((int)a[0], (struct sockaddr*)a[1], (socklen_t*)a[2], (int)a[3]);
+            break;
+        case GUEST_CALL_RENAMEAT2:
+            result = HostBridge::RenamePathAt((int32_t)a[0], (const char*)a[1], (int32_t)a[2], (const char*)a[3], (uint32_t)a[4]);
+            break;
+        case GUEST_CALL_STATX:
+            result = HostBridge::DescribePathExtended((int32_t)a[0], (const char*)a[1], (int32_t)a[2], (uint32_t)a[3], (void*)a[4]);
+            break;
+        default:
+            return false;
+    }
+
+    if (result < 0)
+    {
+        result = -(int64_t)errno;
+    }
+
+    registers.general[0] = (uint64_t)result;
+    return true;
+}
+
 GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
 {
     AbiBridge::Registry& registry = GuestRuntime::BridgeRegistry(instance);
@@ -3781,8 +4082,11 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
     GuestRuntime::ArenaBounds(instance, guestMemoryBase, guestMemoryLength);
     HostBridge::SetGuestMemoryRange((uint64_t)guestMemoryBase, guestMemoryLength);
     HostBridge::SetCodeInvalidator(&InvalidateGuestCode, &instance);
+    HostBridge::SetHintPlacer(&PlaceAtHint, &instance);
     GuestSyscall::SetMemoryProtector(&ProtectGuestMemory, &instance);
     HostBridge::SetMapsProvider(&GuestMaps, &instance);
+    HostBridge::SetAuxiliaryVectorProvider(&GuestAuxiliaryVector, &instance);
+    GuestSyscall::SetSystemCallHandler(&GuestLibc::ServeSystemCall);
 
     GuestState::GuestAddress streams{};
     if (AbiBridge::LookupGuestData(registry, "__sF", streams) != AbiBridge::Result::Ok)
@@ -3990,6 +4294,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"labs", (void*)&HostBridge::AbsoluteLong, word, {word}, 1},
         {"llabs", (void*)&HostBridge::AbsoluteLong, word, {word}, 1},
         {"getpagesize", (void*)&HostBridge::PageSize, integer, {}, 0},
+        {"android_get_device_api_level", (void*)&GuestDeviceApiLevel, integer, {}, 0},
         {"sysconf", (void*)&HostBridge::SystemConfiguration, word, {integer}, 1},
         {"nanosleep", (void*)&HostBridge::SleepPrecisely, integer, {pointer, pointer}, 2},
         {"usleep", (void*)&HostBridge::SleepMicroseconds, integer, {word}, 1},
@@ -4054,6 +4359,16 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"scalbn", (void*)&HostBridge::ScaleByPowerOfTwo, DoubleArgument(), {DoubleArgument(), integer}, 2},
         {"logb", (void*)&HostBridge::UnbiasedExponent, DoubleArgument(), {DoubleArgument()}, 1},
         {"sincos", (void*)&HostBridge::SineAndCosine, VoidArgument(), {DoubleArgument(), pointer, pointer}, 3},
+        {"expm1", (void*)static_cast<double (*)(double)>(&expm1), DoubleArgument(), {DoubleArgument()}, 1},
+        {"log1p", (void*)static_cast<double (*)(double)>(&log1p), DoubleArgument(), {DoubleArgument()}, 1},
+        {"fabs", (void*)static_cast<double (*)(double)>(&fabs), DoubleArgument(), {DoubleArgument()}, 1},
+        {"expm1f", (void*)&expm1f, FloatArgument(), {FloatArgument()}, 1},
+        {"log1pf", (void*)&log1pf, FloatArgument(), {FloatArgument()}, 1},
+        {"fabsf", (void*)&fabsf, FloatArgument(), {FloatArgument()}, 1},
+        {"ilogb", (void*)static_cast<int (*)(double)>(&ilogb), integer, {DoubleArgument()}, 1},
+        {"clock_nanosleep", (void*)&clock_nanosleep, integer, {integer, integer, pointer, pointer}, 4},
+        {"creat", (void*)&HostBridge::CreateFile, integer, {pointer, integer}, 2},
+        {"stat64", (void*)&HostBridge::DescribePath, integer, {pointer, pointer}, 2},
         {"sincosf", (void*)&HostBridge::SineAndCosineNarrow, VoidArgument(), {FloatArgument(), pointer, pointer}, 3},
 
         {"open", (void*)&HostBridge::OpenFile, integer, {pointer, integer, integer}, 3},
@@ -4076,6 +4391,25 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"remove", (void*)&HostBridge::RemoveEntry, integer, {pointer}, 1},
         {"rename", (void*)&HostBridge::RenamePath, integer, {pointer, pointer}, 2},
         {"mkdir", (void*)&HostBridge::CreateDirectory, integer, {pointer, integer}, 2},
+        {"mkdirat", (void*)&HostBridge::CreateDirectoryAt, integer, {integer, pointer, integer}, 3},
+        {"renameat", (void*)&HostBridge::RenameAt, integer, {integer, pointer, integer, pointer}, 4},
+        {"symlinkat", (void*)&HostBridge::CreateSymbolicLinkAt, integer, {pointer, integer, pointer}, 3},
+        {"rewinddir", (void*)&rewinddir, VoidArgument(), {pointer}, 1},
+        {"malloc_usable_size", (void*)&malloc_usable_size, word, {pointer}, 1},
+        {"setsid", (void*)&setsid, integer, {}, 0},
+        {"memmem", (void*)&memmem, pointer, {pointer, word, pointer, word}, 4},
+        {"sendfile64", (void*)&HostBridge::TransferFile, word, {integer, integer, pointer, word}, 4},
+        {"ftruncate64", (void*)&HostBridge::TruncateDescriptor, integer, {integer, word}, 2},
+        {"fstat64", (void*)&HostBridge::DescribeDescriptor, integer, {integer, pointer}, 2},
+        {"lstat64", (void*)&HostBridge::DescribeLink, integer, {pointer, pointer}, 2},
+        {"fstatat64", (void*)&HostBridge::DescribePathAt, integer, {integer, pointer, pointer, integer}, 4},
+        {"acosh", (void*)static_cast<double (*)(double)>(&acosh), DoubleArgument(), {DoubleArgument()}, 1},
+        {"asinh", (void*)static_cast<double (*)(double)>(&asinh), DoubleArgument(), {DoubleArgument()}, 1},
+        {"atanh", (void*)static_cast<double (*)(double)>(&atanh), DoubleArgument(), {DoubleArgument()}, 1},
+        {"remainder", (void*)static_cast<double (*)(double, double)>(&remainder), DoubleArgument(), {DoubleArgument(), DoubleArgument()}, 2},
+        {"erff", (void*)&erff, FloatArgument(), {FloatArgument()}, 1},
+        {"nextafterf", (void*)&nextafterf, FloatArgument(), {FloatArgument(), FloatArgument()}, 2},
+        {"scalbnf", (void*)&scalbnf, FloatArgument(), {FloatArgument(), integer}, 2},
         {"mkfifo", (void*)&HostBridge::CreateFifo, integer, {pointer, integer}, 2},
         {"rmdir", (void*)&HostBridge::RemoveDirectory, integer, {pointer}, 1},
         {"opendir", (void*)&HostBridge::OpenDirectory, pointer, {pointer}, 1},
@@ -4084,6 +4418,8 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"closedir", (void*)&HostBridge::CloseDirectory, integer, {pointer}, 1},
         {"truncate", (void*)&HostBridge::TruncatePath, integer, {pointer, word}, 2},
         {"ftruncate", (void*)&HostBridge::TruncateDescriptor, integer, {integer, word}, 2},
+        {"fallocate", (void*)&fallocate, integer, {integer, integer, word, word}, 4},
+        {"fallocate64", (void*)&fallocate, integer, {integer, integer, word, word}, 4},
         {"posix_fallocate", (void*)&HostBridge::AllocateDescriptorSpace, integer, {integer, word, word}, 3},
         {"posix_fallocate64", (void*)&HostBridge::AllocateDescriptorSpace, integer, {integer, word, word}, 3},
         {"chmod", (void*)&HostBridge::ChangeMode, integer, {pointer, integer}, 2},
@@ -4102,6 +4438,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"utimes", (void*)&HostBridge::SetTimestamps, integer, {pointer, pointer}, 2},
         {"flock", (void*)&HostBridge::LockDescriptor, integer, {integer, integer}, 2},
         {"poll", (void*)&HostBridge::PollDescriptors, integer, {pointer, word, integer}, 3},
+        {"ppoll", (void*)&HostBridge::PollDescriptorsUntil, integer, {pointer, word, pointer, pointer}, 4},
         {"madvise", (void*)&HostBridge::AdviseMemory, integer, {pointer, word, integer}, 3},
         {"munmap", (void*)&HostBridge::UnmapMemory, integer, {pointer, word}, 2},
         {"mmap", (void*)&HostBridge::MapMemory, pointer, {pointer, word, integer, integer, integer, word}, 6},
@@ -4149,6 +4486,9 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"getpriority", (void*)&HostBridge::ReadPriority, integer, {integer, integer}, 2},
         {"setpriority", (void*)&HostBridge::WritePriority, integer, {integer, integer, integer}, 3},
         {"openat", (void*)&HostBridge::OpenFileAt, integer, {integer, pointer, integer, integer}, 4},
+        {"fstatat", (void*)&HostBridge::DescribePathAt, integer, {integer, pointer, pointer, integer}, 4},
+        {"faccessat", (void*)&HostBridge::CheckAccessAt, integer, {integer, pointer, integer}, 3},
+        {"readlinkat", (void*)&HostBridge::ReadLinkAt, word, {integer, pointer, pointer, word}, 4},
         {"unlinkat", (void*)&HostBridge::RemovePathAt, integer, {integer, pointer, integer}, 3},
         {"fchmodat", (void*)&HostBridge::ChangeModeAt, integer, {integer, pointer, integer, integer}, 4},
         {"utimensat", (void*)&HostBridge::SetTimesAt, integer, {integer, pointer, pointer, integer}, 4},
@@ -4178,6 +4518,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"ntohs", (void*)&SwapShort, integer, {integer}, 1},
         {"htonl", (void*)&SwapWord, integer, {integer}, 1},
         {"ntohl", (void*)&SwapWord, integer, {integer}, 1},
+        {"inet_ntoa", (void*)&HostBridge::AddressToStaticText, pointer, {integer}, 1},
         {"inet_ntop", (void*)&HostBridge::AddressToText, pointer, {integer, pointer, pointer, integer}, 4},
         {"inet_pton", (void*)&HostBridge::AddressFromTextInto, integer, {integer, pointer, pointer}, 3},
         {"if_nametoindex", (void*)&HostBridge::InterfaceIndex, integer, {pointer}, 1},
@@ -4265,6 +4606,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"_ZdlPv", (void*)&HostBridge::ReleaseAllocation, VoidArgument(), {pointer}, 1},
         {"_ZdaPv", (void*)&HostBridge::ReleaseAllocation, VoidArgument(), {pointer}, 1},
         {"getprogname", (void*)&HostBridge::ProgramName, pointer, {}, 0},
+        {"setprogname", (void*)&HostBridge::SetProgramName, VoidArgument(), {pointer}, 1},
         {"putwc", (void*)&HostBridge::WriteWideCharacter, integer, {integer, pointer}, 2},
 
         {"frexpf", (void*)&HostBridge::SplitExponentNarrow, FloatArgument(), {FloatArgument(), pointer}, 2},
@@ -4295,6 +4637,9 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"dup3", (void*)&HostBridge::ReplaceDescriptorWithFlags, integer, {integer, integer, integer}, 3},
         {"pipe2", (void*)&HostBridge::CreatePipeWithFlags, integer, {pointer, integer}, 2},
         {"eventfd", (void*)&HostBridge::CreateEventDescriptor, integer, {integer, integer}, 2},
+        {"timerfd_create", (void*)&timerfd_create, integer, {integer, integer}, 2},
+        {"timerfd_settime", (void*)&timerfd_settime, integer, {integer, integer, pointer, pointer}, 4},
+        {"timerfd_gettime", (void*)&timerfd_gettime, integer, {integer, pointer}, 2},
         {"mkstemp", (void*)&HostBridge::CreateTemporaryFile, integer, {pointer}, 1},
         {"posix_fadvise", (void*)&HostBridge::AdviseFileAccess, integer, {integer, word, word, integer}, 4},
         {"posix_fadvise64", (void*)&HostBridge::AdviseFileAccess, integer, {integer, word, word, integer}, 4},
@@ -4368,6 +4713,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
             {"bind", (void*)&bind, integer, {integer, pointer, integer}, 3},
             {"listen", (void*)&listen, integer, {integer, integer}, 2},
             {"accept", (void*)&accept, integer, {integer, pointer, pointer}, 3},
+            {"accept4", (void*)&accept4, integer, {integer, pointer, pointer, integer}, 4},
             {"send", (void*)&send, word, {integer, pointer, word, integer}, 4},
             {"recv", (void*)&recv, word, {integer, pointer, word, integer}, 4},
             {"sendto", (void*)&sendto, word, {integer, pointer, word, integer, pointer, integer}, 6},
@@ -4521,6 +4867,7 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"bind", &DeniedCallHandler, nullptr},
         {"listen", &DeniedCallHandler, nullptr},
         {"accept", &DeniedCallHandler, nullptr},
+        {"accept4", &DeniedCallHandler, nullptr},
         {"send", &DeniedCallHandler, nullptr},
         {"recv", &DeniedCallHandler, nullptr},
         {"shutdown", &DeniedCallHandler, nullptr},
@@ -4543,6 +4890,8 @@ GuestLibc::Result GuestLibc::RegisterAll(GuestRuntime::Instance& instance)
         {"fflush", &FflushHandler, &instance},
         {"pthread_create", &PthreadCreateHandler, &instance},
         {"pthread_join", &PthreadJoinHandler, &instance},
+        {"__pthread_cleanup_push", &CleanupPushHandler, nullptr},
+        {"__pthread_cleanup_pop", &CleanupPopHandler, nullptr},
         {"pthread_mutex_init", &SucceedingStubHandler, nullptr},
         {"pthread_mutex_lock", &MutexLockHandler, nullptr},
         {"pthread_mutex_trylock", &MutexTryLockHandler, nullptr},

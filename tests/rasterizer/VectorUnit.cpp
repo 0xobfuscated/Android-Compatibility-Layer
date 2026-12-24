@@ -497,6 +497,33 @@ static void CheckLayerFollowsTransform()
     FinishCanvas(canvas, surface);
 }
 
+static void CheckCoverageFollowsScale()
+{
+    Rasterizer::Surface surface;
+    Rasterizer::Canvas canvas;
+    PrepareCanvas(canvas, surface, 64);
+
+    Rasterizer::Transform shrink;
+    shrink.scaleX = 0.5f;
+    shrink.scaleY = 0.5f;
+    Rasterizer::Concat(canvas, shrink);
+
+    uint8_t samples[32 * 32];
+    memset(samples, 255, sizeof(samples));
+    Rasterizer::Coverage mask;
+    mask.samples = samples;
+    mask.width = 32;
+    mask.height = 32;
+    mask.pitch = 32;
+
+    Rasterizer::DrawCoverage(canvas, mask, 16, 16, 0xFFFFFFFFu);
+
+    Expect(AlphaOf(PixelAt(surface, 12, 12)) == 255, "a glyph moves and shrinks with the canvas scale");
+    Expect(AlphaOf(PixelAt(surface, 28, 28)) == 0, "a scaled glyph is not drawn at its full size");
+
+    FinishCanvas(canvas, surface);
+}
+
 static void CheckClearBlend()
 {
     Rasterizer::Surface surface;
@@ -591,6 +618,7 @@ int main()
     CheckNegativeCoordinates();
     CheckClipRectFollowsTransform();
     CheckLayerFollowsTransform();
+    CheckCoverageFollowsScale();
     CheckClearBlend();
     CheckImageTint();
 

@@ -8,6 +8,8 @@ namespace HostBridge
 {
     using MapsProvider = std::string (*)(void*);
     void SetMapsProvider(MapsProvider provider, void* context);
+    void SetAuxiliaryVectorProvider(MapsProvider provider, void* context);
+    void SetMappedArchive(const std::string& path);
     void* AllocateBytes(uint64_t size);
     void* AllocateZeroed(uint64_t count, uint64_t size);
     void* ResizeAllocation(void* block, uint64_t size);
@@ -154,6 +156,7 @@ namespace HostBridge
     double PowerOf(double base, double exponent);
     double SquareRootOf(double value);
     double CubeRootOf(double value);
+    int32_t CreateFile(const char* path, int32_t mode);
     double RoundUp(double value);
     double RoundDown(double value);
     double RoundNearest(double value);
@@ -219,6 +222,8 @@ namespace HostBridge
     int32_t RemoveEntry(const char* path);
     int32_t RenamePath(const char* from, const char* to);
     int32_t CreateDirectory(const char* path, int32_t mode);
+    int32_t CreateSymbolicLinkAt(const char* target, int32_t directory, const char* path);
+    int32_t RenameAt(int32_t fromDirectory, const char* from, int32_t toDirectory, const char* to);
     int32_t CreateFifo(const char* path, int32_t mode);
     int32_t RemoveDirectory(const char* path);
     void* OpenDirectory(const char* path);
@@ -239,14 +244,21 @@ namespace HostBridge
     int32_t SetTimestamps(const char* path, const void* times);
     int32_t LockDescriptor(int32_t descriptor, int32_t operation);
     int32_t PollDescriptors(void* descriptors, uint64_t count, int32_t timeout);
+    int32_t PollDescriptorsUntil(void* descriptors, uint64_t count, const void* timeout, const void* mask);
 
     void SetGuestMemoryRange(uint64_t base, uint64_t length);
 
     using CodeInvalidator = void (*)(void* context, uint64_t address, uint64_t length);
     void SetCodeInvalidator(CodeInvalidator invalidator, void* context);
 
+    using HintPlacer = bool (*)(void* context, uint64_t address, uint64_t length, int32_t protection);
+    void SetHintPlacer(HintPlacer placer, void* context);
+
+    void MapLibraryDirectory(const std::string& guestDirectory, const std::string& hostDirectory);
+    std::string AndroidLibraryPath(const std::string& hostPath);
+
     void MapAndroidTree(const char* dataDirectory, const char* externalDirectory, const char* systemDirectory,
-                        const char* packageName);
+                        const char* packageName, const char* fontDirectory = nullptr);
 
     const std::string& ProcessorDescription();
     const std::string& MemoryDescription();
@@ -326,6 +338,12 @@ namespace HostBridge
     void* ErrorLocation();
 
     int32_t OpenFileAt(int32_t directory, const char* path, int32_t flags, int32_t mode);
+    int32_t DescribePathAt(int32_t directory, const char* path, void* out, int32_t flags);
+    int32_t CheckAccessAt(int32_t directory, const char* path, int32_t mode);
+    int64_t ReadLinkAt(int32_t directory, const char* path, char* buffer, uint64_t size);
+    int32_t CreateDirectoryAt(int32_t directory, const char* path, int32_t mode);
+    int32_t RenamePathAt(int32_t fromDirectory, const char* from, int32_t toDirectory, const char* to, uint32_t flags);
+    int32_t DescribePathExtended(int32_t directory, const char* path, int32_t flags, uint32_t mask, void* out);
     int32_t RemovePathAt(int32_t directory, const char* path, int32_t flags);
     int32_t ChangeModeAt(int32_t directory, const char* path, int32_t mode, int32_t flags);
     int32_t SetTimesAt(int32_t directory, const char* path, const void* times, int32_t flags);
@@ -355,6 +373,7 @@ namespace HostBridge
 
     uint32_t AddressFromText(const char* text);
     const char* AddressToText(int32_t family, const void* address, char* buffer, uint32_t size);
+    const char* AddressToStaticText(uint32_t address);
     int32_t AddressFromTextInto(int32_t family, const char* text, void* address);
     uint32_t InterfaceIndex(const char* name);
     int32_t InterfaceAddresses(void* first);

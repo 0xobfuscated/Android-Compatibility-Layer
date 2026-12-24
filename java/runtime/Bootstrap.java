@@ -119,6 +119,11 @@ public final class Bootstrap
         info.minSdkVersion = nativeMinSdkVersion();
         info.targetSdkVersion = nativeTargetSdkVersion();
         info.icon = nativeIcon();
+        info.labelRes = nativeLabelResource();
+        if (info.labelRes == 0)
+        {
+            info.nonLocalizedLabel = nativeLabel();
+        }
         if (nativeDebuggable()) info.flags |= ApplicationInfo.FLAG_DEBUGGABLE;
         if (nativeExtractNativeLibs()) info.flags |= ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
 
@@ -348,7 +353,10 @@ public final class Bootstrap
         try
         {
             instrumentation.callActivityOnCreate(activity, restored);
-            instrumentation.callActivityOnPostCreate(activity, restored);
+            if (!activity.isFinishing())
+            {
+                instrumentation.callActivityOnPostCreate(activity, restored);
+            }
             if (restored != null) instrumentation.callActivityOnRestoreInstanceState(activity, restored);
 
             if (activity.isFinishing())
@@ -434,7 +442,7 @@ public final class Bootstrap
                 }
             }
         }
-        window.setInputSink(new WindowBridge.InputSink()
+        final WindowBridge.InputSink input = new WindowBridge.InputSink()
         {
             @Override
             public void onTouch(android.view.MotionEvent event)
@@ -497,9 +505,11 @@ public final class Bootstrap
                     Log.e(TAG, "the activity threw while handling a key", cause);
                 }
             }
-        });
+        };
+        window.setInputSink(input);
 
         scheduleScriptedReconfigure();
+        scheduleScriptedTaps(input);
 
         Log.i(TAG, "entering the main loop, frameLimit=" + frameLimit);
 
@@ -558,6 +568,43 @@ public final class Bootstrap
     }
 
     private static boolean sDescribedInputState = true;
+
+    private static void scheduleScriptedTaps(final WindowBridge.InputSink input)
+    {
+        String script = Settings.get("taps");
+        if (script == null || script.isEmpty())
+        {
+            return;
+        }
+
+        android.os.Handler handler = new android.os.Handler(Looper.getMainLooper());
+        for (String entry : script.split(";"))
+        {
+            String[] fields = entry.trim().split("[:,]");
+            if (fields.length != 3)
+            {
+                Log.w(TAG, "a scripted tap could not be read: " + entry + " (want <millis>:<x>,<y>)");
+                continue;
+            }
+
+            long delay = Long.parseLong(fields[0].trim());
+            float x = Float.parseFloat(fields[1].trim());
+            float y = Float.parseFloat(fields[2].trim());
+
+            handler.postDelayed(() ->
+            {
+                Log.i(TAG, "scripted tap at " + x + "," + y);
+                long pressed = android.os.SystemClock.uptimeMillis();
+                input.onTouch(android.view.MotionEvent.obtain(pressed, pressed, android.view.MotionEvent.ACTION_DOWN, x, y, 0));
+
+                handler.postDelayed(() ->
+                {
+                    long released = android.os.SystemClock.uptimeMillis();
+                    input.onTouch(android.view.MotionEvent.obtain(pressed, released, android.view.MotionEvent.ACTION_UP, x, y, 0));
+                }, 80);
+            }, delay);
+        }
+    }
 
     private static void scheduleScriptedReconfigure()
     {
@@ -749,6 +796,7 @@ public final class Bootstrap
         provider.enabled = nativeProviderEnabled(index);
         provider.name = nativeProviderClassName(index);
         provider.authority = nativeProviderAuthority(index);
+        provider.exported = nativeProviderExported(index);
         provider.directBootAware = nativeProviderDirectBootAware(index);
         provider.grantUriPermissions = nativeProviderGrantUriPermissions(index);
 
@@ -760,6 +808,10 @@ public final class Bootstrap
     private static native String nativePackageName();
 
     private static native String nativeApplicationClassName();
+
+    private static native int nativeLabelResource();
+
+    private static native String nativeLabel();
 
     private static native String nativeAppComponentFactory();
 
@@ -851,7 +903,7 @@ public final class Bootstrap
 
     private static native String nativeLauncherActivity();
 
-    private static native int nativeActivityTheme(String className);
+    static native int nativeActivityTheme(String className);
 
     private static native int nativeMinSdkVersion();
 
@@ -870,6 +922,8 @@ public final class Bootstrap
     private static native String nativeProviderClassName(int index);
 
     private static native String nativeProviderAuthority(int index);
+
+    private static native boolean nativeProviderExported(int index);
 
     private static native boolean nativeProviderDirectBootAware(int index);
 

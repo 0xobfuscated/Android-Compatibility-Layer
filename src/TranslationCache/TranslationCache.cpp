@@ -6,8 +6,8 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "Settings/Settings.hpp"
@@ -134,7 +134,7 @@ TranslationCache::Result TranslationCache::Store(const Configuration& configurat
     entry.path = configuration.root + "/" + key + ".o";
     entry.objectBytes = length;
 
-    std::string partial = entry.path + ".partial." + std::to_string((long)getpid());
+    std::string partial = entry.path + ".partial." + ScratchToken();
 
     int descriptor = open(partial.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (descriptor < 0) return Result::Unwritable;
@@ -187,19 +187,31 @@ TranslationCache::Result TranslationCache::Adopt(const Configuration& configurat
     return Result::Ok;
 }
 
-static bool WriterHasGone(const std::string& name, const char* marker)
+static constexpr time_t ABANDONED_AFTER_SECONDS = 6 * 60 * 60;
+
+std::string TranslationCache::ScratchToken()
 {
-    size_t at = name.find(marker);
-    if (at == std::string::npos) return false;
+    struct timespec now = {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
 
-    const char* digits = name.c_str() + at + strlen(marker);
-    char* end = nullptr;
-    long writer = strtol(digits, &end, 10);
+    uint64_t nanos = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+    return std::to_string((long)getpid()) + "." + std::to_string((unsigned long long)nanos);
+}
 
-    if (end == digits || writer <= 0) return false;
-    if (*end != '\0' && *end != '.') return false;
+static bool IsAbandoned(const std::string& path, const std::string& name)
+{
+    if (name.find(".building.") == std::string::npos && name.find(".partial.") == std::string::npos)
+    {
+        return false;
+    }
 
-    return kill((pid_t)writer, 0) != 0 && errno == ESRCH;
+    struct stat described = {};
+    if (lstat(path.c_str(), &described) != 0)
+    {
+        return false;
+    }
+
+    return time(nullptr) - described.st_mtime > ABANDONED_AFTER_SECONDS;
 }
 
 TranslationCache::Result TranslationCache::SweepAbandoned(const Configuration& configuration, uint64_t& removed)
@@ -216,9 +228,16 @@ TranslationCache::Result TranslationCache::SweepAbandoned(const Configuration& c
         if (!entry) break;
 
         std::string name = entry->d_name;
-        if (!WriterHasGone(name, ".building.") && !WriterHasGone(name, ".partial.")) continue;
+        std::string path = configuration.root + "/" + name;
+        if (!IsAbandoned(path, name))
+        {
+            continue;
+        }
 
-        if (unlink((configuration.root + "/" + name).c_str()) == 0) removed += 1;
+        if (unlink(path.c_str()) == 0)
+        {
+            removed += 1;
+        }
     }
 
     closedir(directory);

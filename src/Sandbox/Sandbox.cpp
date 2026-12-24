@@ -114,6 +114,10 @@ Sandbox::Result Sandbox::RestrictFilesystem(const Policy& policy, Report& report
 
     uint64_t readAccess = READ_ACCESS & attribute.handled_access_fs;
     uint64_t writeAccess = WRITE_ACCESS & attribute.handled_access_fs;
+    if (policy.allowSocketFiles)
+    {
+        writeAccess |= LANDLOCK_ACCESS_FS_MAKE_SOCK & attribute.handled_access_fs;
+    }
     uint64_t deviceAccess = DEVICE_ACCESS & attribute.handled_access_fs;
 
     bool applied = false;

@@ -33,6 +33,29 @@ public class IntentFilter
         if (action != null && !mActions.contains(action)) mActions.add(action);
     }
 
+    public void dump(android.util.Printer printer, String prefix)
+    {
+        for (int index = 0; index < countActions(); index++)
+        {
+            printer.println(prefix + "Action: \"" + getAction(index) + "\"");
+        }
+
+        for (int index = 0; index < countCategories(); index++)
+        {
+            printer.println(prefix + "Category: \"" + getCategory(index) + "\"");
+        }
+
+        for (int index = 0; index < countDataSchemes(); index++)
+        {
+            printer.println(prefix + "Scheme: \"" + getDataScheme(index) + "\"");
+        }
+
+        for (int index = 0; index < countDataTypes(); index++)
+        {
+            printer.println(prefix + "Type: \"" + getDataType(index) + "\"");
+        }
+    }
+
     public final int countActions()
     {
         return mActions.size();

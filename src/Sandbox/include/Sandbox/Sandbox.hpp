@@ -6,7 +6,7 @@
 
 namespace Sandbox
 {
-    inline constexpr uint64_t DEFAULT_ADDRESS_SPACE_HEADROOM_BYTES = 32ull * 1024ull * 1024ull * 1024ull;
+    inline constexpr uint64_t DEFAULT_ADDRESS_SPACE_HEADROOM_BYTES = 64ull * 1024ull * 1024ull * 1024ull;
     inline constexpr uint64_t DEFAULT_FILE_SIZE_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
     inline constexpr uint64_t DEFAULT_THREAD_LIMIT = 0;
 
@@ -35,6 +35,7 @@ namespace Sandbox
         bool allowNetwork = false;
         bool allowProcessExecution = false;
         bool allowMountChanges = false;
+        bool allowSocketFiles = false;
         uint64_t addressSpaceHeadroomBytes = DEFAULT_ADDRESS_SPACE_HEADROOM_BYTES;
         uint64_t fileSizeBytes = DEFAULT_FILE_SIZE_BYTES;
         uint64_t threadLimit = DEFAULT_THREAD_LIMIT;

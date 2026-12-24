@@ -19,9 +19,14 @@ struct LoweringCase
     uint32_t code[8];
     int codeWords;
     uint64_t general[4];
+    bool checkResult = false;
+    uint64_t expected = 0;
 };
 
 static const LoweringCase LOWERING_CASES[] = {
+    {"rounding_float_to_integer_conversions",
+     {0x1e270001u, 0x6e21a822u, 0x5ea1a823u, 0x1e260040u, 0x1e260064u, 0x0b042000u},
+     6, {0x40200000ull, 0, 0, 0}, true, 0x302},
     {"scalar_indexed_fma_and_high_lane_moves",
      {0x9e670020u, 0x9e670041u, 0x9eaf0060u, 0x9eae0004u, 0x5f801032u, 0x5fa05033u, 0x5f801834u, 0x5fa01835u},
      8, {0, 0x400000003f800000ull, 0x3f80000040000000ull, 0x40a0000040800000ull}},
@@ -48,6 +53,36 @@ static const LoweringCase LOWERING_CASES[] = {
     {"scalar_cmgt_signed_lane",
      {0x9E670000u, 0x9E670021u, 0x5EE13402u, 0x9E660040u},
      4, {1, ~0ull, 0, 0}},
+    {"mla_by_element",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2fa10002u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x3ffd0006805cff07ull},
+    {"mls_by_element",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2f714002u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0xffff00067eddff07ull},
+    {"mul_by_high_element",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x0f518802u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x40ffc048c04000ull},
+    {"uqshrn",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2f089402u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0xff00007f807f0101ull},
+    {"sqshrn",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x0f1c9402u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0xe0007fff80007fffull},
+    {"sqshrun",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2f0e8402u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x10ff00ff4840ull},
+    {"rshrn",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x0f0c8c02u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x4f800001210ull},
+    {"uqrshrn",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2f309c02u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0xffffffffffffffffull},
+    {"sqrshrun",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x2f198c02u, 0x9e660040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x80ff0000ffffull},
+    {"sqrshrn_high_half",
+     {0x9e670000u, 0x9eaf0020u, 0x9e670001u, 0x9eaf0021u, 0x9e670042u, 0x4f0d9c02u, 0x9eae0040u},
+     7, {0x80017fff01230100ull, 0xfffe000300407f80ull, 0x500000007ull, 0}, true, 0x87f807f2420ull},
 };
 
 static constexpr int LOWERING_CASE_COUNT = (int)(sizeof(LOWERING_CASES) / sizeof(LOWERING_CASES[0]));
@@ -128,6 +163,77 @@ static bool DecodeCase(const VectorCase& testCase, Ir::Function& function, Vecto
 }
 
 static int loweringCompiled = 0;
+
+static Interpreter::ExitStatus InterpretOne(uint32_t encoding, VectorMemory& memory, GuestState::Registers& registers)
+{
+    Arm64Decoder::Context context;
+    context.memory.Read = &MemoryRead;
+    context.memory.Write = &MemoryWrite;
+    context.memory.context = &memory;
+
+    Ir::Function function;
+    Ir::Block block;
+    block.guestAddress = (GuestState::GuestAddress)VECTOR_CODE_BASE;
+    block.guestEndAddress = (GuestState::GuestAddress)(VECTOR_CODE_BASE + 4);
+
+    Interpreter::ExitStatus status;
+    memset(&status, 0, sizeof(status));
+
+    if (Arm64Decoder::DecodeInstruction(context, encoding, block.guestAddress, function, block) == Arm64Decoder::Result::Ok)
+    {
+        Interpreter::Configuration configuration;
+        status = Interpreter::RunBlock(block, registers, context.memory, configuration);
+    }
+
+    return status;
+}
+
+static void RunLoadFourReplicated(int& failures)
+{
+    VectorMemory memory;
+    memset(&memory, 0, sizeof(memory));
+
+    const uint32_t values[4] = {11, 22, 33, 44};
+    memcpy(memory.scratch, values, sizeof(values));
+
+    GuestState::Registers registers;
+    GuestState::Reset(registers);
+    registers.general[10] = VECTOR_SCRATCH_BASE;
+    InterpretOne(0x4d60e940u, memory, registers);
+
+    for (int index = 0; index < 4; ++index)
+    {
+        uint64_t expected = ((uint64_t)values[index] << 32) | values[index];
+        if (registers.vector[index].low != expected || registers.vector[index].high != expected)
+        {
+            printf("FAIL ld4r_fills_four_registers\n");
+            failures += 1;
+            return;
+        }
+    }
+
+    printf("PASS ld4r_fills_four_registers\n");
+}
+
+static void RunLinkRegisterBranch(int& failures)
+{
+    VectorMemory memory;
+    memset(&memory, 0, sizeof(memory));
+
+    GuestState::Registers registers;
+    GuestState::Reset(registers);
+    registers.general[30] = 0x1234;
+    Interpreter::ExitStatus status = InterpretOne(0xd63f03c0u, memory, registers);
+
+    if ((uint64_t)status.targetAddress == 0x1234 && registers.general[30] == VECTOR_CODE_BASE + 4)
+    {
+        printf("PASS blr_x30_branches_to_the_old_value\n");
+        return;
+    }
+
+    printf("FAIL blr_x30_branches_to_the_old_value: went to %016llx\n", (unsigned long long)status.targetAddress);
+    failures += 1;
+}
 
 static void RunLoweringCases(LlvmBackend::Session& session, int& failures)
 {
@@ -223,6 +329,14 @@ static void RunLoweringCases(LlvmBackend::Session& session, int& failures)
             printf("FAIL %s: T0 x0=%016llx x2=%016llx nzcv=%08x, T1 x0=%016llx x2=%016llx nzcv=%08x\n", loweringCase.name,
                    (unsigned long long)interpreted.general[0], (unsigned long long)interpreted.general[2], interpreted.flagsNzcv,
                    (unsigned long long)recompiled.general[0], (unsigned long long)recompiled.general[2], recompiled.flagsNzcv);
+            failures += 1;
+            continue;
+        }
+
+        if (loweringCase.checkResult && interpreted.general[0] != loweringCase.expected)
+        {
+            printf("FAIL %s: x0=%016llx, hardware gives %016llx\n", loweringCase.name,
+                   (unsigned long long)interpreted.general[0], (unsigned long long)loweringCase.expected);
             failures += 1;
             continue;
         }
@@ -333,6 +447,8 @@ int main()
 
     printf("\n--- directed lowering cases ---\n");
     RunLoweringCases(session, failures);
+    RunLinkRegisterBranch(failures);
+    RunLoadFourReplicated(failures);
 
     LlvmBackend::Statistics statistics = LlvmBackend::GetStatistics(session);
     printf("\n%d silicon cases compiled and compared, %d skipped as not yet lowerable, %d directed cases, %d failed\n", compiled, skipped,

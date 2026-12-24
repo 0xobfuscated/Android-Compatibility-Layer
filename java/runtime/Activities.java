@@ -58,9 +58,19 @@ public final class Activities
     {
     }
 
+    private static void applyManifestTheme(Activity activity, String className)
+    {
+        int theme = Bootstrap.nativeActivityTheme(className);
+        if (theme != 0)
+        {
+            activity.setTheme(theme);
+        }
+    }
+
     public static void attachRuntime(Context base, Application application, AppComponentFactory factory, ClassLoader loader,
                                      Instrumentation instrumentation, String packageName)
     {
+        DocumentProvider.register(base);
         sBaseContext = base;
         sApplication = application;
         sFactory = factory;
@@ -178,32 +188,45 @@ public final class Activities
         }
 
         Components.Record record = Components.resolve(Components.ACTIVITY, intent);
-        if (record == null)
+        String className;
+        if (record != null)
+        {
+            className = record.className;
+        }
+        else if (DocumentPickerActivity.handles(intent.getAction()))
+        {
+            className = DocumentPickerActivity.class.getName();
+        }
+        else
         {
             Log.w(TAG, "no activity answers " + intent + ", so nothing was started");
             return;
         }
 
         Intent launch = new Intent(intent);
-        launch.setComponent(new ComponentName(sPackageName, record.className));
+        launch.setComponent(new ComponentName(sPackageName, className));
 
         final int flags = launch.getFlags();
-        final int launchMode = Bootstrap.nativeActivityLaunchMode(record.className);
+        final int launchMode = Bootstrap.nativeActivityLaunchMode(className);
 
-        if (reusedExisting(record.className, launch, flags, launchMode)) return;
+        if (reusedExisting(className, launch, flags, launchMode))
+        {
+            return;
+        }
 
         Entry caller = sStack.isEmpty() ? null : sStack.get(sStack.size() - 1);
 
         Activity started;
         try
         {
-            started = sFactory.instantiateActivity(sLoader, record.className, launch);
+            started = sFactory.instantiateActivity(sLoader, className, launch);
+            applyManifestTheme(started, className);
             started.attach(sBaseContext, sApplication);
             started.setIntent(launch);
         }
         catch (Throwable cause)
         {
-            Log.e(TAG, "could not instantiate activity " + record.className, cause);
+            Log.e(TAG, "could not instantiate activity " + className, cause);
             return;
         }
 
@@ -224,7 +247,7 @@ public final class Activities
 
         Entry entry = new Entry();
         entry.activity = started;
-        entry.className = record.className;
+        entry.className = className;
         entry.intent = launch;
         entry.launchMode = launchMode;
         entry.noHistory = (flags & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0;
@@ -244,15 +267,18 @@ public final class Activities
 
         sStack.add(entry);
 
-        Log.i(TAG, "started " + record.className + " in task " + entry.taskId + ", stack is now " + sStack.size() + " deep");
+        Log.i(TAG, "started " + className + " in task " + entry.taskId + ", stack is now " + sStack.size() + " deep");
 
-        android.os.Bundle restored = restoreInstanceState(record.className);
+        android.os.Bundle restored = restoreInstanceState(className);
         entry.savedState = restored;
 
         try
         {
             sInstrumentation.callActivityOnCreate(started, restored);
-            sInstrumentation.callActivityOnPostCreate(started, restored);
+            if (!started.isFinishing())
+            {
+                sInstrumentation.callActivityOnPostCreate(started, restored);
+            }
             if (restored != null) sInstrumentation.callActivityOnRestoreInstanceState(started, restored);
             sInstrumentation.callActivityOnStart(started);
             sInstrumentation.callActivityOnResume(started);
@@ -434,6 +460,7 @@ public final class Activities
         try
         {
             replacement = sFactory.instantiateActivity(sLoader, entry.className, entry.intent);
+            applyManifestTheme(replacement, entry.className);
             replacement.attach(sBaseContext, sApplication);
             replacement.setIntent(entry.intent);
             replacement.setLastNonConfigurationInstance(retained);

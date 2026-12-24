@@ -2,6 +2,17 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <initializer_list>
+
+static uint8_t RegisterBytes(bool wide)
+{
+    if (wide)
+    {
+        return 16;
+    }
+
+    return 8;
+}
 
 static uint32_t AllocateValue(Ir::Function& function)
 {
@@ -503,13 +514,13 @@ static Arm64Decoder::Result DecodeBranch(Ir::Function& function, Ir::Block& bloc
     if ((encoding & 0xffdffc1fu) == 0xd61f0000u)
     {
         bool link = (encoding >> 21) & 1;
+        Ir::Value target = EmitReadGeneral(function, block, address, (encoding >> 5) & 0x1f, Ir::ValueType::Int64, false);
+
         if (link)
         {
             Ir::Value returnAddress = EmitConstant(function, block, address, static_cast<uint64_t>(address) + 4, Ir::ValueType::Int64);
             EmitWriteGeneral(block, address, 30, returnAddress, Ir::ValueType::Int64, false);
         }
-
-        Ir::Value target = EmitReadGeneral(function, block, address, (encoding >> 5) & 0x1f, Ir::ValueType::Int64, false);
 
         Ir::Instruction& instruction = Append(block, Ir::Opcode::BranchIndirect, address, Ir::ValueType::Int64);
         instruction.operands[0] = target;
@@ -1113,6 +1124,85 @@ static uint8_t CompareLaneCount(bool scalarForm, bool wide, Ir::LaneWidth laneWi
     return (uint8_t)(8 / Ir::LaneSizeInBytes(laneWidth));
 }
 
+static Ir::Value EmitVectorOperation(Ir::Function& function, Ir::Block& block, GuestState::GuestAddress address, Ir::Opcode opcode,
+                                     Ir::LaneWidth laneWidth, uint8_t registerBytes, std::initializer_list<Ir::Value> operands,
+                                     uint64_t immediate = 0)
+{
+    Ir::Instruction& instruction = Append(block, opcode, address, Ir::ValueType::Vector128);
+    std::copy(operands.begin(), operands.end(), instruction.operands);
+    instruction.operandCount = (uint8_t)operands.size();
+    instruction.laneWidth = laneWidth;
+    instruction.laneCount = (uint8_t)(registerBytes / Ir::LaneSizeInBytes(laneWidth));
+    instruction.immediate = immediate;
+    instruction.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Vector128);
+    return instruction.result;
+}
+
+static Ir::Value EmitVectorSplat(Ir::Function& function, Ir::Block& block, GuestState::GuestAddress address, uint64_t element,
+                                 Ir::LaneWidth laneWidth, uint8_t registerBytes)
+{
+    Ir::Value scalar = EmitConstant(function, block, address, element, Ir::ValueType::Int64);
+    return EmitVectorOperation(function, block, address, Ir::Opcode::VectorDuplicate, laneWidth, registerBytes, {scalar});
+}
+
+static void EmitNarrowedWrite(Ir::Function& function, Ir::Block& block, GuestState::GuestAddress address, uint32_t rd, Ir::Value source,
+                              Ir::LaneWidth laneWidth, bool upperHalf)
+{
+    Ir::Value previous = EmitReadVector(function, block, address, rd, Ir::ValueType::Vector128);
+    Ir::Value narrowed = EmitVectorOperation(function, block, address, Ir::Opcode::VectorNarrow, laneWidth, RegisterBytes(false),
+                                             {source, previous}, upperHalf);
+
+    Ir::ValueType written = Ir::ValueType::Int64;
+    if (upperHalf)
+    {
+        written = Ir::ValueType::Vector128;
+    }
+    EmitWriteVector(block, address, rd, narrowed, written);
+}
+
+static Ir::Value EmitReverseBitsPerByte(Ir::Function& function, Ir::Block& block, GuestState::GuestAddress address, Ir::Value source,
+                                        uint8_t registerBytes)
+{
+    auto splat = [&](uint8_t element)
+    {
+        return EmitVectorSplat(function, block, address, element, Ir::LaneWidth::Byte, registerBytes);
+    };
+    auto apply = [&](Ir::Opcode opcode, Ir::Value left, Ir::Value right)
+    {
+        return EmitVectorOperation(function, block, address, opcode, Ir::LaneWidth::Byte, registerBytes, {left, right});
+    };
+
+    const uint8_t lowBits[3] = {0x55, 0x33, 0x0f};
+    Ir::Value value = source;
+
+    for (int step = 0; step < 3; ++step)
+    {
+        int shift = 1 << step;
+        Ir::Value mask = splat(lowBits[step]);
+        Ir::Value down = apply(Ir::Opcode::VectorShiftLeftUnsigned, value, splat((uint8_t)-shift));
+        Ir::Value upper = apply(Ir::Opcode::VectorAnd, down, mask);
+        Ir::Value kept = apply(Ir::Opcode::VectorAnd, value, mask);
+        Ir::Value lower = apply(Ir::Opcode::VectorShiftLeftUnsigned, kept, splat((uint8_t)shift));
+        value = apply(Ir::Opcode::VectorOr, upper, lower);
+    }
+
+    return value;
+}
+
+static uint64_t ConversionRounding(uint32_t opcode, bool floatFamily)
+{
+    if (opcode == 0x1b)
+    {
+        return 2;
+    }
+    if (opcode == 0x1c)
+    {
+        return 4;
+    }
+
+    return floatFamily;
+}
+
 static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, Ir::Block& block, uint32_t encoding, GuestState::GuestAddress address)
 {
     uint32_t rd = encoding & 0x1f;
@@ -1301,6 +1391,19 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
             return Arm64Decoder::Result::Ok;
         }
 
+        if (scalarOpcode == 0x1a || ((scalarOpcode == 0x1b || scalarOpcode == 0x1c) && !sourceIsFloat))
+        {
+            Ir::Value value = EmitReadVector(function, block, address, rn, scalarFloat);
+            Ir::Instruction& convert = Append(block, Ir::Opcode::FloatConvertRounded, address, scalarInteger);
+            convert.operands[0] = value;
+            convert.operandCount = 1;
+            convert.immediate = (ConversionRounding(scalarOpcode, sourceIsFloat) << 1) | (uint64_t)unsignedForm;
+            convert.updatesFloatingPointStatus = true;
+            convert.result = Ir::MakeValue(AllocateValue(function), scalarInteger);
+            EmitWriteVector(block, address, rd, convert.result, scalarInteger);
+            return Arm64Decoder::Result::Ok;
+        }
+
         if (scalarOpcode == 0x1b && sourceIsFloat)
         {
             Ir::Value value = EmitReadVector(function, block, address, rn, scalarFloat);
@@ -1321,7 +1424,7 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         uint32_t cmode = (encoding >> 12) & 0xf;
         uint64_t abcdefgh = (((encoding >> 16) & 0x7) << 5) | ((encoding >> 5) & 0x1f);
 
-        bool merging = cmode < 14 && (cmode & 1) != 0;
+        bool merging = cmode < 12 && (cmode & 1) != 0;
         uint64_t immediate = 0;
 
         if (cmode == 15)
@@ -1550,51 +1653,78 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
             return Arm64Decoder::Result::Ok;
         }
 
-        if (opcode == 0x10)
+        if (opcode >= 0x10 && opcode <= 0x13)
         {
-            if (sizeIndex == 3 || unsignedForm) return Arm64Decoder::Result::Unimplemented;
+            if (sizeIndex == 3)
+            {
+                return Arm64Decoder::Result::Unimplemented;
+            }
+
+            bool saturating = opcode >= 0x12 || unsignedForm;
+            bool signedSource = unsignedForm != (opcode >= 0x12);
+            bool signedResult = signedSource && !unsignedForm;
+            bool rounding = (opcode & 1) != 0;
 
             int amount = (int)(2 * elementBits) - (int)encoded;
             Ir::LaneWidth wideWidth = LaneWidthFor(sizeIndex + 1);
-            uint8_t lanes = (uint8_t)(8 / narrowBytes);
+
+            auto spread = [&](uint64_t element)
+            {
+                return EmitVectorSplat(function, block, address, element, wideWidth, RegisterBytes(true));
+            };
+            auto combine = [&](Ir::Opcode operation, Ir::Value first, Ir::Value second, uint64_t mode = 0)
+            {
+                return EmitVectorOperation(function, block, address, operation, wideWidth, RegisterBytes(true), {first, second}, mode);
+            };
+
+            Ir::Opcode shiftKind = Ir::Opcode::VectorShiftLeftUnsigned;
+            if (signedSource)
+            {
+                shiftKind = Ir::Opcode::VectorShiftLeftSigned;
+            }
 
             Ir::Value source = EmitReadVector(function, block, address, rn, vectorType);
-            Ir::Value spread = EmitConstant(function, block, address, (uint64_t)(uint8_t)(int8_t)(-amount), Ir::ValueType::Int64);
+            Ir::Value reduced = combine(shiftKind, source, spread((uint8_t)-amount));
 
-            Ir::Instruction& amounts = Append(block, Ir::Opcode::VectorDuplicate, address, vectorType);
-            amounts.operands[0] = spread;
-            amounts.operandCount = 1;
-            amounts.laneWidth = wideWidth;
-            amounts.laneCount = lanes;
-            amounts.result = Ir::MakeValue(AllocateValue(function), vectorType);
-            Ir::Value counts = amounts.result;
+            if (rounding)
+            {
+                Ir::Value below = combine(Ir::Opcode::VectorShiftLeftUnsigned, source, spread((uint8_t)(1 - amount)));
+                Ir::Value carry = combine(Ir::Opcode::VectorAnd, below, spread(1));
+                reduced = combine(Ir::Opcode::VectorAdd, reduced, carry);
+            }
 
-            Ir::Instruction& shifted = Append(block, Ir::Opcode::VectorShiftLeftUnsigned, address, vectorType);
-            shifted.operands[0] = source;
-            shifted.operands[1] = counts;
-            shifted.operandCount = 2;
-            shifted.laneWidth = wideWidth;
-            shifted.laneCount = lanes;
-            shifted.result = Ir::MakeValue(AllocateValue(function), vectorType);
-            Ir::Value reduced = shifted.result;
+            if (saturating)
+            {
+                constexpr uint64_t UNSIGNED_FORM = 1;
+                constexpr uint64_t MINIMUM = 2;
+                uint64_t largest = (1ull << elementBits) - 1;
+                uint64_t smallest = 0;
+                if (signedResult)
+                {
+                    largest >>= 1;
+                    smallest = ~largest;
+                }
 
-            Ir::Value previous = EmitReadVector(function, block, address, rd, vectorType);
+                if (signedSource)
+                {
+                    reduced = combine(Ir::Opcode::VectorMinMax, reduced, spread(smallest));
+                    reduced = combine(Ir::Opcode::VectorMinMax, reduced, spread(largest), MINIMUM);
+                }
+                else
+                {
+                    reduced = combine(Ir::Opcode::VectorMinMax, reduced, spread(largest), UNSIGNED_FORM | MINIMUM);
+                }
+            }
 
-            Ir::Instruction& narrowed = Append(block, Ir::Opcode::VectorNarrow, address, vectorType);
-            narrowed.operands[0] = reduced;
-            narrowed.operands[1] = previous;
-            narrowed.operandCount = 2;
-            narrowed.laneWidth = narrowWidth;
-            narrowed.laneCount = lanes;
-            narrowed.immediate = wide ? 1u : 0u;
-            narrowed.result = Ir::MakeValue(AllocateValue(function), vectorType);
-
-            EmitWriteVector(block, address, rd, narrowed.result, wide ? vectorType : Ir::ValueType::Int64);
+            EmitNarrowedWrite(function, block, address, rd, reduced, narrowWidth, wide);
             return Arm64Decoder::Result::Ok;
         }
 
-        if (opcode != 0x00 && opcode != 0x02 && opcode != 0x0a) return Arm64Decoder::Result::Unimplemented;
-        if (opcode == 0x0a && unsignedForm) return Arm64Decoder::Result::Unimplemented;
+        bool insert = unsignedForm && (opcode == 0x08 || opcode == 0x0a);
+        if (opcode != 0x00 && opcode != 0x02 && opcode != 0x0a && !insert)
+        {
+            return Arm64Decoder::Result::Unimplemented;
+        }
         if (sizeIndex == 3 && !wide) return Arm64Decoder::Result::Unallocated;
 
         bool leftShift = opcode == 0x0a;
@@ -1623,6 +1753,27 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         shifted.laneCount = lanes;
         shifted.result = Ir::MakeValue(AllocateValue(function), vectorType);
         Ir::Value produced = shifted.result;
+
+        if (insert)
+        {
+            uint64_t ones = ~0ull >> (64 - elementBits);
+            uint64_t kept = ones;
+            if (leftShift)
+            {
+                kept = (1ull << amount) - 1;
+            }
+            else if ((uint32_t)amount < elementBits)
+            {
+                kept = ones & ~(ones >> amount);
+            }
+
+            Ir::Value mask = EmitVectorSplat(function, block, address, kept, narrowWidth, RegisterBytes(wide));
+            Ir::Value previous = EmitReadVector(function, block, address, rd, vectorType);
+            Ir::Value preserved = EmitVectorOperation(function, block, address, Ir::Opcode::VectorAnd, Ir::LaneWidth::Byte,
+                                                      RegisterBytes(wide), {previous, mask});
+            produced = EmitVectorOperation(function, block, address, Ir::Opcode::VectorOr, Ir::LaneWidth::Byte, RegisterBytes(wide),
+                                           {preserved, produced});
+        }
 
         if (opcode == 0x02)
         {
@@ -1831,6 +1982,40 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
 
         if (size == 3) return Arm64Decoder::Result::Unallocated;
 
+        if (opcode == 0x4 || opcode == 0x6)
+        {
+            uint32_t elementBits = 8u << size;
+            Ir::LaneWidth wideLane = LaneWidthFor(size + 1);
+
+            auto splat = [&](uint64_t element)
+            {
+                return EmitVectorSplat(function, block, address, element, wideLane, RegisterBytes(true));
+            };
+            auto apply = [&](Ir::Opcode operation, Ir::Value left, Ir::Value right)
+            {
+                return EmitVectorOperation(function, block, address, operation, wideLane, RegisterBytes(true), {left, right});
+            };
+
+            Ir::Opcode operation = Ir::Opcode::VectorAdd;
+            if (opcode == 0x6)
+            {
+                operation = Ir::Opcode::VectorSubtract;
+            }
+
+            Ir::Value left = EmitReadVector(function, block, address, rn, vectorType);
+            Ir::Value right = EmitReadVector(function, block, address, rm, vectorType);
+            Ir::Value total = apply(operation, left, right);
+
+            if (unsignedForm)
+            {
+                total = apply(Ir::Opcode::VectorAdd, total, splat(1ull << (elementBits - 1)));
+            }
+            total = apply(Ir::Opcode::VectorShiftLeftUnsigned, total, splat((uint8_t)-elementBits));
+
+            EmitNarrowedWrite(function, block, address, rd, total, LaneWidthFor(size), wide);
+            return Arm64Decoder::Result::Ok;
+        }
+
         Ir::Opcode combine = Ir::Opcode::Invalid;
         bool accumulate = false;
         bool subtracting = false;
@@ -1969,7 +2154,11 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         return Arm64Decoder::Result::Ok;
     }
 
-    if ((encoding & 0xbf00fc00u) == 0x0f008000u)
+    bool multiplyByElement = (encoding & 0xbf00f400u) == 0x0f008000u;
+    bool addByElement = (encoding & 0xbf00f400u) == 0x2f000000u;
+    bool subtractByElement = (encoding & 0xbf00f400u) == 0x2f004000u;
+
+    if (multiplyByElement || addByElement || subtractByElement)
     {
         uint32_t size = (encoding >> 22) & 0x3;
         if (size != 2 && size != 1) return Arm64Decoder::Result::Unimplemented;
@@ -1987,23 +2176,29 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
         extract.laneWidth = LaneWidthFor(size);
         extract.laneIndex = (uint8_t)element;
         extract.result = Ir::MakeValue(AllocateValue(function), Ir::ValueType::Int64);
+        Ir::Value chosen = extract.result;
 
-        Ir::Instruction& duplicate = Append(block, Ir::Opcode::VectorDuplicate, address, vectorType);
-        duplicate.operands[0] = extract.result;
-        duplicate.operandCount = 1;
-        duplicate.laneWidth = LaneWidthFor(size);
-        duplicate.laneCount = (uint8_t)((wide ? 16 : 8) / Ir::LaneSizeInBytes(LaneWidthFor(size)));
-        duplicate.result = Ir::MakeValue(AllocateValue(function), vectorType);
+        auto apply = [&](Ir::Opcode operation, std::initializer_list<Ir::Value> operands)
+        {
+            return EmitVectorOperation(function, block, address, operation, LaneWidthFor(size), RegisterBytes(wide), operands);
+        };
 
-        Ir::Instruction& multiply = Append(block, Ir::Opcode::VectorMultiply, address, vectorType);
-        multiply.operands[0] = left;
-        multiply.operands[1] = duplicate.result;
-        multiply.operandCount = 2;
-        multiply.laneWidth = LaneWidthFor(size);
-        multiply.laneCount = duplicate.laneCount;
-        multiply.result = Ir::MakeValue(AllocateValue(function), vectorType);
+        Ir::Value repeated = apply(Ir::Opcode::VectorDuplicate, {chosen});
+        Ir::Value produced = apply(Ir::Opcode::VectorMultiply, {left, repeated});
 
-        EmitWriteVector(block, address, rd, multiply.result, vectorType);
+        if (!multiplyByElement)
+        {
+            Ir::Opcode operation = Ir::Opcode::VectorAdd;
+            if (subtractByElement)
+            {
+                operation = Ir::Opcode::VectorSubtract;
+            }
+
+            Ir::Value previous = EmitReadVector(function, block, address, rd, vectorType);
+            produced = apply(operation, {previous, produced});
+        }
+
+        EmitWriteVector(block, address, rd, produced, vectorType);
         return Arm64Decoder::Result::Ok;
     }
 
@@ -2656,6 +2851,15 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
             return Arm64Decoder::Result::Ok;
         }
 
+        if (opcode == 0x05 && unsignedForm && size == 1)
+        {
+            Ir::Value source = EmitReadVector(function, block, address, rn, vectorType);
+            Ir::Value reversed = EmitReverseBitsPerByte(function, block, address, source, RegisterBytes(wide));
+
+            EmitWriteVector(block, address, rd, reversed, vectorType);
+            return Arm64Decoder::Result::Ok;
+        }
+
         if (opcode == 0x13 && unsignedForm)
         {
             if (size == 3) return Arm64Decoder::Result::Unallocated;
@@ -2826,6 +3030,35 @@ static Arm64Decoder::Result DecodeVectorDataProcessing(Ir::Function& function, I
             narrowed.result = Ir::MakeValue(AllocateValue(function), vectorType);
 
             EmitWriteVector(block, address, rd, narrowed.result, wide ? vectorType : Ir::ValueType::Int64);
+            return Arm64Decoder::Result::Ok;
+        }
+
+        if (opcode == 0x1a || ((opcode == 0x1b || opcode == 0x1c) && !floatFamily))
+        {
+            if (doubleLanes && !wide)
+            {
+                return Arm64Decoder::Result::Unallocated;
+            }
+
+            Ir::LaneWidth stepWidth = Ir::LaneWidth::Word;
+            if (doubleLanes)
+            {
+                stepWidth = Ir::LaneWidth::Double;
+            }
+
+            Ir::Value source = EmitReadVector(function, block, address, rn, vectorType);
+            Ir::Value rounded = EmitVectorOperation(function, block, address, Ir::Opcode::VectorFloatRound, stepWidth, RegisterBytes(wide),
+                                                    {source}, ConversionRounding(opcode, floatFamily));
+
+            uint64_t mode = 2;
+            if (unsignedForm)
+            {
+                mode = 0;
+            }
+            Ir::Value converted = EmitVectorOperation(function, block, address, Ir::Opcode::VectorConvertFloat, stepWidth,
+                                                      RegisterBytes(wide), {rounded}, mode);
+
+            EmitWriteVector(block, address, rd, converted, vectorType);
             return Arm64Decoder::Result::Ok;
         }
 
@@ -3770,8 +4003,6 @@ static Arm64Decoder::Result DecodeVectorLoadStore(Ir::Function& function, Ir::Bl
         if (!postIndex && rm != 0) return Arm64Decoder::Result::Unallocated;
 
         uint32_t registers = ((opcode & 1) << 1 | replicate) + 1;
-        if (registers != 1) return Arm64Decoder::Result::Unimplemented;
-
         uint32_t scale = (opcode >> 1) & 0x3;
         uint32_t elementSize = 0;
         uint32_t index = 0;
@@ -3789,7 +4020,12 @@ static Arm64Decoder::Result DecodeVectorLoadStore(Ir::Function& function, Ir::Bl
         }
         else if (scale == 2)
         {
-            if ((size & 1) == 0)
+            if (size > 1)
+            {
+                return Arm64Decoder::Result::Unallocated;
+            }
+
+            if (size == 0)
             {
                 elementSize = 2;
                 index = ((wide ? 1u : 0u) << 1) | selectBit;
@@ -3807,55 +4043,59 @@ static Arm64Decoder::Result DecodeVectorLoadStore(Ir::Function& function, Ir::Bl
             elementSize = size;
         }
 
-        Ir::ValueType accessType = VectorAccessType(elementSize);
-        Ir::Value pointer = EmitAddress(function, block, address, rn, 0);
         Ir::ValueType vectorType = Ir::ValueType::Vector128;
 
-        if (scale == 3)
+        for (uint32_t each = 0; each < registers; ++each)
         {
-            Ir::Value loaded = EmitLoad(function, block, address, pointer, accessType, Ir::MemoryOrder::Relaxed);
+            uint32_t target = (rt + each) % 32;
+            Ir::Value pointer = EmitAddress(function, block, address, rn, (int64_t)each << elementSize);
+            Ir::ValueType accessType = VectorAccessType(elementSize);
+            if (scale == 3)
+            {
+                Ir::Value loaded = EmitLoad(function, block, address, pointer, accessType, Ir::MemoryOrder::Relaxed);
 
-            Ir::Instruction& spread = Append(block, Ir::Opcode::VectorDuplicate, address, vectorType);
-            spread.operands[0] = loaded;
-            spread.operandCount = 1;
-            spread.laneWidth = LaneWidthFor(elementSize);
-            spread.laneCount = (uint8_t)((wide ? 16 : 8) / Ir::LaneSizeInBytes(LaneWidthFor(elementSize)));
-            spread.result = Ir::MakeValue(AllocateValue(function), vectorType);
+                Ir::Instruction& spread = Append(block, Ir::Opcode::VectorDuplicate, address, vectorType);
+                spread.operands[0] = loaded;
+                spread.operandCount = 1;
+                spread.laneWidth = LaneWidthFor(elementSize);
+                spread.laneCount = (uint8_t)(RegisterBytes(wide) / Ir::LaneSizeInBytes(LaneWidthFor(elementSize)));
+                spread.result = Ir::MakeValue(AllocateValue(function), vectorType);
 
-            EmitWriteVector(block, address, rt, spread.result, vectorType);
-        }
-        else if (load)
-        {
-            Ir::Value loaded = EmitLoad(function, block, address, pointer, accessType, Ir::MemoryOrder::Relaxed);
-            Ir::Value previous = EmitReadVector(function, block, address, rt, vectorType);
+                EmitWriteVector(block, address, target, spread.result, vectorType);
+            }
+            else if (load)
+            {
+                Ir::Value loaded = EmitLoad(function, block, address, pointer, accessType, Ir::MemoryOrder::Relaxed);
+                Ir::Value previous = EmitReadVector(function, block, address, target, vectorType);
 
-            Ir::Instruction& insert = Append(block, Ir::Opcode::VectorInsertLane, address, vectorType);
-            insert.operands[0] = previous;
-            insert.operands[1] = loaded;
-            insert.operandCount = 2;
-            insert.laneWidth = LaneWidthFor(elementSize);
-            insert.laneIndex = (uint8_t)index;
-            insert.result = Ir::MakeValue(AllocateValue(function), vectorType);
+                Ir::Instruction& insert = Append(block, Ir::Opcode::VectorInsertLane, address, vectorType);
+                insert.operands[0] = previous;
+                insert.operands[1] = loaded;
+                insert.operandCount = 2;
+                insert.laneWidth = LaneWidthFor(elementSize);
+                insert.laneIndex = (uint8_t)index;
+                insert.result = Ir::MakeValue(AllocateValue(function), vectorType);
 
-            EmitWriteVector(block, address, rt, insert.result, vectorType);
-        }
-        else
-        {
-            Ir::Value source = EmitReadVector(function, block, address, rt, vectorType);
+                EmitWriteVector(block, address, target, insert.result, vectorType);
+            }
+            else
+            {
+                Ir::Value source = EmitReadVector(function, block, address, target, vectorType);
 
-            Ir::Instruction& extract = Append(block, Ir::Opcode::VectorExtractLane, address, vectorType);
-            extract.operands[0] = source;
-            extract.operandCount = 1;
-            extract.laneWidth = LaneWidthFor(elementSize);
-            extract.laneIndex = (uint8_t)index;
-            extract.result = Ir::MakeValue(AllocateValue(function), accessType);
+                Ir::Instruction& extract = Append(block, Ir::Opcode::VectorExtractLane, address, vectorType);
+                extract.operands[0] = source;
+                extract.operandCount = 1;
+                extract.laneWidth = LaneWidthFor(elementSize);
+                extract.laneIndex = (uint8_t)index;
+                extract.result = Ir::MakeValue(AllocateValue(function), accessType);
 
-            EmitStore(block, address, pointer, extract.result, accessType, Ir::MemoryOrder::Relaxed);
+                EmitStore(block, address, pointer, extract.result, accessType, Ir::MemoryOrder::Relaxed);
+            }
         }
 
         if (postIndex)
         {
-            int64_t stride = (int64_t)1 << elementSize;
+            int64_t stride = (int64_t)registers << elementSize;
             Ir::Value base = EmitReadGeneral(function, block, address, rn, Ir::ValueType::Int64, true);
             Ir::Value step = rm == 31 ? EmitConstant(function, block, address, (uint64_t)stride, Ir::ValueType::Int64)
                                       : EmitReadGeneral(function, block, address, rm, Ir::ValueType::Int64, false);

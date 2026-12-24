@@ -164,18 +164,11 @@ Rasterizer::Result Rasterizer::Restore(Canvas& canvas)
 
 Rasterizer::Result Rasterizer::Translate(Canvas& canvas, int32_t deltaX, int32_t deltaY)
 {
-    if (canvas.depth < 1) return Result::StateStackUnderflow;
-
-    State& state = TopState(canvas);
-    state.translateX += deltaX;
-    state.translateY += deltaY;
-
     Transform step;
     step.translateX = static_cast<float>(deltaX);
     step.translateY = static_cast<float>(deltaY);
-    state.transform = Multiply(state.transform, step);
 
-    return Result::Ok;
+    return Concat(canvas, step);
 }
 
 Rasterizer::Result Rasterizer::ClipRect(Canvas& canvas, const Rect& rect)
@@ -345,6 +338,64 @@ Rasterizer::Result Rasterizer::DrawRectBlend(Canvas& canvas, const Rect& rect, u
     return Result::Ok;
 }
 
+static bool OnlyTranslates(const Rasterizer::Transform& transform)
+{
+    return transform.scaleX == 1.0f && transform.scaleY == 1.0f && transform.skewX == 0.0f && transform.skewY == 0.0f;
+}
+
+static float CoverageAt(const Rasterizer::Coverage& mask, int32_t column, int32_t row)
+{
+    if (column < 0 || row < 0 || column >= mask.width || row >= mask.height)
+    {
+        return 0.0f;
+    }
+
+    return static_cast<float>(mask.samples[static_cast<std::ptrdiff_t>(row) * mask.pitch + column]);
+}
+
+static void DrawTransformedCoverage(Rasterizer::Canvas& canvas, const Rasterizer::Coverage& mask, int32_t x, int32_t y, uint32_t color)
+{
+    const Rasterizer::State& state = Rasterizer::CurrentState(canvas);
+
+    Rasterizer::Transform inverse;
+    if (!Rasterizer::Invert(state.transform, inverse))
+    {
+        return;
+    }
+
+    Rasterizer::Rect device = Rasterizer::MapBounds(state.transform, Rasterizer::Rect{x, y, x + mask.width, y + mask.height});
+    Rasterizer::Rect bounds{0, 0, static_cast<int32_t>(canvas.surface.width), static_cast<int32_t>(canvas.surface.height)};
+    Rasterizer::Rect area = Rasterizer::Intersect(Rasterizer::Intersect(device, state.clip), bounds);
+
+    for (int32_t deviceY = area.top; deviceY < area.bottom; ++deviceY)
+    {
+        uint8_t* row = canvas.surface.pixels + static_cast<size_t>(deviceY) * canvas.surface.stride;
+        uint32_t* pixel = reinterpret_cast<uint32_t*>(row) + area.left;
+
+        for (int32_t deviceX = area.left; deviceX < area.right; ++deviceX)
+        {
+            float centerX = static_cast<float>(deviceX) + 0.5f;
+            float centerY = static_cast<float>(deviceY) + 0.5f;
+            float u = inverse.scaleX * centerX + inverse.skewX * centerY + inverse.translateX - static_cast<float>(x) - 0.5f;
+            float v = inverse.skewY * centerX + inverse.scaleY * centerY + inverse.translateY - static_cast<float>(y) - 0.5f;
+
+            int32_t column = static_cast<int32_t>(std::floor(u));
+            int32_t line = static_cast<int32_t>(std::floor(v));
+            float alongX = u - static_cast<float>(column);
+            float alongY = v - static_cast<float>(line);
+            float upper = CoverageAt(mask, column, line) * (1.0f - alongX) + CoverageAt(mask, column + 1, line) * alongX;
+            float lower = CoverageAt(mask, column, line + 1) * (1.0f - alongX) + CoverageAt(mask, column + 1, line + 1) * alongX;
+            uint32_t coverage = static_cast<uint32_t>(upper * (1.0f - alongY) + lower * alongY + 0.5f);
+
+            if (coverage != 0)
+            {
+                *pixel = BlendPixel(color, *pixel, coverage);
+            }
+            ++pixel;
+        }
+    }
+}
+
 Rasterizer::Result Rasterizer::DrawCoverage(Canvas& canvas, const Coverage& mask, int32_t x, int32_t y, uint32_t color)
 {
     if (!canvas.surface.pixels) return Result::InvalidSurface;
@@ -352,6 +403,12 @@ Rasterizer::Result Rasterizer::DrawCoverage(Canvas& canvas, const Coverage& mask
     if (!mask.samples) return Result::OutOfRange;
     if (mask.width <= 0 || mask.height <= 0) return Result::Ok;
     if (mask.pitch < mask.width) return Result::OutOfRange;
+
+    if (!OnlyTranslates(CurrentState(canvas).transform))
+    {
+        DrawTransformedCoverage(canvas, mask, x, y, color);
+        return Result::Ok;
+    }
 
     Rect requested{x, y, x + mask.width, y + mask.height};
     Rect area = ToDeviceRect(canvas, requested);

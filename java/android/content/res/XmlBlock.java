@@ -111,7 +111,12 @@ public final class XmlBlock implements AutoCloseable
         @Override
         public String getText()
         {
-            return null;
+            if (mEventType != TEXT)
+            {
+                return null;
+            }
+
+            return nativeText(mHandle);
         }
 
         @Override
@@ -156,7 +161,18 @@ public final class XmlBlock implements AutoCloseable
         @Override
         public String getNamespace()
         {
-            return NO_NAMESPACE;
+            if (mEventType != START_TAG && mEventType != END_TAG)
+            {
+                return NO_NAMESPACE;
+            }
+
+            String namespace = nativeElementNamespace(mHandle);
+            if (namespace == null)
+            {
+                return NO_NAMESPACE;
+            }
+
+            return namespace;
         }
 
         @Override
@@ -285,7 +301,19 @@ public final class XmlBlock implements AutoCloseable
         @Override
         public String getAttributeValue(int index)
         {
-            return nativeAttributeStringValue(mHandle, index);
+            String value = nativeAttributeStringValue(mHandle, index);
+            if (value != null)
+            {
+                return value;
+            }
+
+            int[] typed = nativeAttributeValue(mHandle, index);
+            if (typed == null)
+            {
+                return null;
+            }
+
+            return android.util.TypedValue.coerceToString(typed[0], typed[1]);
         }
 
         @Override
@@ -446,6 +474,10 @@ public final class XmlBlock implements AutoCloseable
         private static native void nativeClose(long handle);
 
         private static native String nativeElementName(long handle);
+
+        private static native String nativeElementNamespace(long handle);
+
+        private static native String nativeText(long handle);
 
         private static native int nativeLineNumber(long handle);
 

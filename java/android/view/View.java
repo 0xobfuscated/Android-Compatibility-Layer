@@ -2125,6 +2125,11 @@ public class View implements android.view.accessibility.AccessibilityEventSource
 
     public void setBackground(android.graphics.drawable.Drawable background)
     {
+        setBackgroundDrawable(background);
+    }
+
+    public void setBackgroundDrawable(android.graphics.drawable.Drawable background)
+    {
         if (mBackground == background) return;
 
         if (mBackground != null) mBackground.setCallback(null);
@@ -2304,11 +2309,6 @@ public class View implements android.view.accessibility.AccessibilityEventSource
         if (mBackground != null) mBackground.jumpToCurrentState();
         if (mForeground != null) mForeground.jumpToCurrentState();
         if (mStateListAnimator != null) mStateListAnimator.jumpToCurrentState();
-    }
-
-    public void setBackgroundDrawable(android.graphics.drawable.Drawable background)
-    {
-        setBackground(background);
     }
 
     public boolean isInTouchMode()
@@ -3956,7 +3956,7 @@ public class View implements android.view.accessibility.AccessibilityEventSource
 
     public void invalidateDrawable(android.graphics.drawable.Drawable who)
     {
-        invalidate();
+        invalidateInternal(0, 0, getWidth(), getHeight());
     }
 
     public void scheduleDrawable(android.graphics.drawable.Drawable who, Runnable what, long when)
@@ -4377,12 +4377,17 @@ public class View implements android.view.accessibility.AccessibilityEventSource
 
     public void postOnAnimation(Runnable action)
     {
-        post(action);
+        postOnAnimationDelayed(action, 0);
     }
 
     public void postOnAnimationDelayed(Runnable action, long delayMillis)
     {
-        postDelayed(action, delayMillis);
+        if (action == null || getHandler() == null)
+        {
+            return;
+        }
+
+        Choreographer.getInstance().postCallbackDelayed(Choreographer.CALLBACK_ANIMATION, action, null, delayMillis);
     }
 
     public boolean removeCallbacks(Runnable action)
@@ -4393,6 +4398,7 @@ public class View implements android.view.accessibility.AccessibilityEventSource
         if (handler == null) return false;
 
         handler.removeCallbacks(action);
+        Choreographer.getInstance().removeCallbacks(Choreographer.CALLBACK_ANIMATION, action, null);
         return true;
     }
 
@@ -4470,12 +4476,13 @@ public class View implements android.view.accessibility.AccessibilityEventSource
 
     public void postInvalidateOnAnimation()
     {
-        postInvalidateDelayed(0);
+        removeCallbacks(mInvalidateRunnable);
+        postOnAnimation(mInvalidateRunnable);
     }
 
     public void postInvalidateOnAnimation(int left, int top, int right, int bottom)
     {
-        postInvalidateDelayed(0);
+        postInvalidateOnAnimation();
     }
 
     private final Runnable mInvalidateRunnable = new Runnable()

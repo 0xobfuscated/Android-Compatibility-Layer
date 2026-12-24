@@ -630,7 +630,7 @@ AheadOfTime::Result AheadOfTime::Translate(GuestRuntime::Instance& runtime, uint
             return Result::CacheFailed;
         }
 
-        std::string scratch = cacheConfiguration.root + "/" + key + ".building." + std::to_string((unsigned long long)getpid());
+        std::string scratch = cacheConfiguration.root + "/" + key + ".building." + TranslationCache::ScratchToken();
 
         Result built = BuildLibrary(runtime, ranges, translatable, scratch, statistics);
         LlvmBackend::ReturnFreedMemory();

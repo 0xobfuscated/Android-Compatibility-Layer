@@ -11,6 +11,8 @@ public class DrawableInflater
 {
     public static final String ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android";
 
+    private static final ThreadLocal<Resources.Theme> sTheme = new ThreadLocal<>();
+
     public static Drawable inflate(Resources resources, XmlPullParser parser, AttributeSet attributes)
         throws java.io.IOException, org.xmlpull.v1.XmlPullParserException
     {
@@ -27,7 +29,20 @@ public class DrawableInflater
         if (drawable == null) drawable = forClass(name, attributes);
         if (drawable == null) return null;
 
-        drawable.inflate(resources, parser, attributes, theme);
+        Resources.Theme enclosing = sTheme.get();
+        if (theme != null)
+        {
+            sTheme.set(theme);
+        }
+
+        try
+        {
+            drawable.inflate(resources, parser, attributes, sTheme.get());
+        }
+        finally
+        {
+            sTheme.set(enclosing);
+        }
         return drawable;
     }
 
@@ -46,11 +61,15 @@ public class DrawableInflater
             case "inset": return new InsetDrawable();
             case "clip": return new ClipDrawable();
             case "scale": return new ScaleDrawable();
-            case "rotate": return new RotateDrawable();
+            case "rotate":
+            case "animated-rotate":
+                return new RotateDrawable();
             case "level-list": return new LevelListDrawable();
             case "selector": return new StateListDrawable();
             case "animated-selector": return new AnimatedStateListDrawable();
             case "animation-list": return new AnimationDrawable();
+            case "com.android.internal.graphics.drawable.AnimationScaleListDrawable":
+                return new AnimationScaleListDrawable();
             case "animated-image": return new AnimatedImageDrawable();
             case "ripple": return new RippleDrawable();
             case "adaptive-icon": return new AdaptiveIconDrawable();
@@ -84,8 +103,17 @@ public class DrawableInflater
     {
         Drawable drawable = null;
 
+        int[] direct = typedValue(attributes, "drawable");
+        if (direct != null && direct[0] >= TypedValue.TYPE_FIRST_COLOR_INT && direct[0] <= TypedValue.TYPE_LAST_COLOR_INT)
+        {
+            drawable = new ColorDrawable(direct[1]);
+        }
+
         int reference = reference(attributes, "drawable", 0);
-        if (reference != 0) drawable = resources.getDrawable(reference);
+        if (reference != 0)
+        {
+            drawable = resources.getDrawable(reference, sTheme.get());
+        }
 
         int itemDepth = parser.getDepth();
         int event;
@@ -178,7 +206,26 @@ public class DrawableInflater
     {
         if (!(attributes instanceof XmlBlock.Parser)) return null;
 
-        return ((XmlBlock.Parser) attributes).getAttributeTypedValue(ANDROID_NAMESPACE, name);
+        int[] packed = ((XmlBlock.Parser) attributes).getAttributeTypedValue(ANDROID_NAMESPACE, name);
+        Resources.Theme theme = sTheme.get();
+        if (packed == null || packed[0] != TypedValue.TYPE_ATTRIBUTE || theme == null)
+        {
+            return packed;
+        }
+
+        TypedValue resolved = new TypedValue();
+        if (!theme.resolveAttribute(packed[1], resolved, true))
+        {
+            return packed;
+        }
+
+        boolean literal = resolved.type != TypedValue.TYPE_STRING && resolved.type != TypedValue.TYPE_REFERENCE;
+        if (literal)
+        {
+            return new int[] {resolved.type, resolved.data};
+        }
+
+        return new int[] {TypedValue.TYPE_REFERENCE, resolved.resourceId};
     }
 
     static float dimension(Resources resources, AttributeSet attributes, String name, float fallback)
@@ -259,7 +306,7 @@ public class DrawableInflater
             {
                 try
                 {
-                    return resources.getColor(packed[1]);
+                    return resources.getColor(packed[1], sTheme.get());
                 }
                 catch (RuntimeException failure)
                 {
@@ -374,7 +421,7 @@ public class DrawableInflater
             {
                 try
                 {
-                    return resources.getColorStateList(packed[1]);
+                    return resources.getColorStateList(packed[1], sTheme.get());
                 }
                 catch (RuntimeException failure)
                 {

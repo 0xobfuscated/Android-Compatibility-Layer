@@ -5,6 +5,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_set>
@@ -444,7 +445,11 @@ Apk::Result Apk::ParseManifest(void* apkHandle, Manifest& manifest)
             {
                 uint32_t id = AndroidfwXmlAttributeResourceId(xml, index);
                 if (id == ATTRIBUTE_NAME) provider.className = AttributeString(xml, index);
-                if (id == ATTRIBUTE_AUTHORITIES) provider.authorities = AttributeString(xml, index);
+                if (id == ATTRIBUTE_AUTHORITIES)
+                {
+                    provider.authorities = AttributeString(xml, index);
+                    provider.authoritiesResource = AttributeReference(xml, index);
+                }
                 if (id == ATTRIBUTE_EXPORTED) provider.exported = AndroidfwXmlAttributeInt(xml, index, 0) != 0;
                 if (id == ATTRIBUTE_DIRECT_BOOT_AWARE) provider.directBootAware = AndroidfwXmlAttributeInt(xml, index, 0) != 0;
                 if (id == ATTRIBUTE_GRANT_URI_PERMISSIONS)
@@ -579,6 +584,43 @@ Apk::Result Apk::ParseManifest(void* apkHandle, Manifest& manifest)
     AndroidfwXmlClose(xml);
 
     if (!IsValidPackageName(manifest.packageName)) return Result::MalformedManifest;
+
+    auto expand = [&](std::string& className)
+    {
+        if (className.empty())
+        {
+            return;
+        }
+        if (className.front() == '.')
+        {
+            className = manifest.packageName + className;
+        }
+        else if (className.find('.') == std::string::npos)
+        {
+            className = manifest.packageName + "." + className;
+        }
+    };
+
+    expand(manifest.applicationClassName);
+    expand(manifest.appComponentFactory);
+    for (ActivityInfo& activity : manifest.activities)
+    {
+        expand(activity.className);
+        expand(activity.targetActivity);
+    }
+    for (ServiceInfo& service : manifest.services)
+    {
+        expand(service.className);
+    }
+    for (ReceiverInfo& receiver : manifest.receivers)
+    {
+        expand(receiver.className);
+    }
+    for (ProviderInfo& provider : manifest.providers)
+    {
+        expand(provider.className);
+    }
+
     if (manifest.applicationClassName.empty()) manifest.applicationClassName = DEFAULT_APPLICATION_CLASS;
     return Result::Ok;
 }
@@ -814,6 +856,117 @@ Apk::Result Apk::DiscoverSplits(const std::string& basePath, std::vector<std::st
     return Result::Ok;
 }
 
+void Apk::RemoveOtherSplits(const std::string& basePath, const std::vector<std::string>& kept)
+{
+    std::vector<std::string> present;
+    DiscoverSplits(basePath, present);
+
+    for (const std::string& path : present)
+    {
+        if (std::find(kept.begin(), kept.end(), path) == kept.end())
+        {
+            unlink(path.c_str());
+        }
+    }
+}
+
+Apk::Result Apk::UnpackBundle(const std::string& bundlePath, const std::string& destinationDirectory, std::string& basePath,
+                              std::vector<std::string>& splitPaths)
+{
+    basePath.clear();
+    splitPaths.clear();
+
+    Package bundle;
+    bundle.path = bundlePath;
+
+    Result result = EnumerateArchive(bundle);
+    if (result != Result::Ok || FindEntry(bundle, "AndroidManifest.xml") >= 0)
+    {
+        Close(bundle);
+        return result;
+    }
+
+    std::vector<int> members;
+    for (size_t index = 0; index < bundle.entries.size(); ++index)
+    {
+        const std::string& name = bundle.entries[index].name;
+        if (name.size() > 4 && name.find('/') == std::string::npos && name.compare(name.size() - 4, 4, ".apk") == 0)
+        {
+            members.push_back((int)index);
+        }
+    }
+
+    if (members.empty())
+    {
+        Close(bundle);
+        return Result::Ok;
+    }
+
+    std::error_code failure;
+    std::filesystem::create_directories(destinationDirectory, failure);
+    if (failure)
+    {
+        Close(bundle);
+        return Result::MappingFailed;
+    }
+
+    const std::string baseDestination = destinationDirectory + "/base.apk";
+
+    for (int member : members)
+    {
+        const Entry& entry = bundle.entries[(size_t)member];
+
+        if (basePath.empty() && MatchesExtracted(baseDestination, entry))
+        {
+            basePath = baseDestination;
+            continue;
+        }
+
+        const std::string destination = destinationDirectory + "/split_" + entry.name;
+        std::string splitName;
+
+        result = ExtractEntry(bundle, member, destination);
+        if (result == Result::Ok)
+        {
+            result = ReadSplitName(destination, splitName);
+        }
+        if (result != Result::Ok)
+        {
+            break;
+        }
+
+        if (!splitName.empty())
+        {
+            splitPaths.push_back(destination);
+            continue;
+        }
+
+        if (rename(destination.c_str(), baseDestination.c_str()) != 0)
+        {
+            result = Result::MappingFailed;
+            break;
+        }
+
+        basePath = baseDestination;
+    }
+
+    Close(bundle);
+
+    if (result == Result::Ok && basePath.empty())
+    {
+        result = Result::MalformedArchive;
+    }
+    if (result != Result::Ok)
+    {
+        return result;
+    }
+
+    std::sort(splitPaths.begin(), splitPaths.end());
+    RemoveOtherSplits(basePath, splitPaths);
+
+    return Result::Ok;
+}
+
 Apk::Result Apk::OpenWithSplits(const std::string& path, const std::vector<std::string>& splitPaths, const std::string& frameworkPath,
                                 Package& package)
 {
@@ -859,11 +1012,43 @@ Apk::Result Apk::OpenWithSplits(const std::string& path, const std::vector<std::
         return result;
     }
 
+    for (const std::string& split : splitPaths)
+    {
+        Package part;
+        part.path = split;
+
+        result = EnumerateArchive(part);
+        if (result != Result::Ok)
+        {
+            Close(part);
+            Close(package);
+            return result;
+        }
+
+        for (const std::string& abi : part.nativeAbis)
+        {
+            if (std::find(package.nativeAbis.begin(), package.nativeAbis.end(), abi) == package.nativeAbis.end())
+            {
+                package.nativeAbis.push_back(abi);
+            }
+        }
+
+        package.splitArchives.push_back(std::move(part));
+    }
+
     result = ParseManifest(handle, package.manifest);
     if (result != Result::Ok)
     {
         Close(package);
         return result;
+    }
+
+    for (ProviderInfo& provider : package.manifest.providers)
+    {
+        if (provider.authoritiesResource != 0)
+        {
+            provider.authorities = ResolveString(package, provider.authoritiesResource);
+        }
     }
 
     return Result::Ok;
@@ -881,6 +1066,14 @@ void Apk::Close(Package& package)
         AndroidfwZipClose((AndroidfwZip*)package.archiveHandle);
         package.archiveHandle = nullptr;
     }
+    for (Package& part : package.splitArchives)
+    {
+        Close(part);
+    }
+
+    package.splitArchives.clear();
+    package.splitPaths.clear();
+    package.splitNames.clear();
     package.path.clear();
     package.frameworkPath.clear();
     package.hasFramework = false;
@@ -976,30 +1169,53 @@ Apk::Result Apk::ExtractNativeLibraries(const Package& package, const std::strin
 
     std::string prefix = std::string(NATIVE_LIBRARY_PREFIX) + abi + "/";
 
-    std::vector<std::string> names;
-    uint64_t budget = 0;
-
-    for (const Entry& entry : package.entries)
+    std::vector<const Package*> archives{&package};
+    for (const Package& part : package.splitArchives)
     {
-        if (NativeLibraryAbi(entry.name) != abi) continue;
-        if (entry.name.compare(0, prefix.size(), prefix) != 0) continue;
-
-        if ((int)names.size() >= MAX_NATIVE_LIBRARIES) return Result::MalformedArchive;
-        if (entry.uncompressedSize > MAX_EXTRACT_TOTAL_BYTES - budget) return Result::MalformedArchive;
-
-        budget += entry.uncompressedSize;
-        names.push_back(entry.name);
+        archives.push_back(&part);
     }
 
-    for (const std::string& name : names)
+    uint64_t budget = 0;
+
+    for (const Package* archive : archives)
     {
-        std::string leaf = name.substr(prefix.size());
-        if (leaf.empty() || leaf.find('/') != std::string::npos) return Result::MalformedArchive;
+        for (size_t index = 0; index < archive->entries.size(); ++index)
+        {
+            const Entry& entry = archive->entries[index];
+            if (NativeLibraryAbi(entry.name) != abi)
+            {
+                continue;
+            }
+            if (entry.name.compare(0, prefix.size(), prefix) != 0)
+            {
+                continue;
+            }
 
-        Result result = ExtractEntry(package, FindEntry(package, name), destinationDirectory + "/" + leaf);
-        if (result != Result::Ok) return result;
+            if ((int)extracted.size() >= MAX_NATIVE_LIBRARIES)
+            {
+                return Result::MalformedArchive;
+            }
+            if (entry.uncompressedSize > MAX_EXTRACT_TOTAL_BYTES - budget)
+            {
+                return Result::MalformedArchive;
+            }
 
-        extracted.push_back(leaf);
+            budget += entry.uncompressedSize;
+
+            std::string leaf = entry.name.substr(prefix.size());
+            if (leaf.empty() || leaf.find('/') != std::string::npos)
+            {
+                return Result::MalformedArchive;
+            }
+
+            Result result = ExtractEntry(*archive, (int)index, destinationDirectory + "/" + leaf);
+            if (result != Result::Ok)
+            {
+                return result;
+            }
+
+            extracted.push_back(leaf);
+        }
     }
 
     return Result::Ok;

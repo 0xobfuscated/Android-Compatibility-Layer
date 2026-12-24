@@ -2,17 +2,23 @@
 
 #include "Diagnostics/Diagnostics.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <mutex>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -167,6 +173,33 @@ static GuestSyscall::Result ClockGetTimeSyscall(GuestState::Registers& registers
     return GuestSyscall::Result::Ok;
 }
 
+static GuestSyscall::Result ClockNanosleepSyscall(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    struct timespec wanted = {};
+    struct timespec remaining = {};
+    if (!memory.Read(memory.context, (GuestState::GuestAddress)registers.general[2], &wanted, sizeof(wanted)))
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EFAULT);
+        return GuestSyscall::Result::Ok;
+    }
+
+    clockid_t clock = (clockid_t)registers.general[0];
+    int flags = (int)registers.general[1];
+    uint64_t remainingAddress = registers.general[3];
+
+    long returned = syscall(SYS_clock_nanosleep, clock, flags, &wanted, &remaining);
+    registers.general[0] = ErrnoResult(returned);
+
+    bool interrupted = returned < 0 && errno == EINTR && (flags & TIMER_ABSTIME) == 0;
+    if (interrupted && remainingAddress != 0 &&
+        !memory.Write(memory.context, (GuestState::GuestAddress)remainingAddress, &remaining, sizeof(remaining)))
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EFAULT);
+    }
+
+    return GuestSyscall::Result::Ok;
+}
+
 static GuestSyscall::Result GetTimeOfDaySyscall(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
 {
     uint64_t address = registers.general[0];
@@ -270,6 +303,108 @@ static GuestSyscall::Result ProtectMemorySyscall(GuestState::Registers& register
     return GuestSyscall::Result::Ok;
 }
 
+static bool CopyWhatTheKernelCanRead(uint64_t source, void* destination, size_t length)
+{
+    static std::mutex scratchMutex;
+    static int scratch = memfd_create("probe", MFD_CLOEXEC);
+
+    std::lock_guard<std::mutex> guard(scratchMutex);
+    if (pwrite(scratch, (const void*)(uintptr_t)source, length, 0) != (ssize_t)length)
+    {
+        return false;
+    }
+
+    return pread(scratch, destination, length, 0) == (ssize_t)length;
+}
+
+static GuestSyscall::Result ReadOwnMemorySyscall(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory)
+{
+    uint64_t localCount = registers.general[2];
+    uint64_t remoteCount = registers.general[4];
+
+    if ((pid_t)registers.general[0] != getpid())
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EPERM);
+        return GuestSyscall::Result::Ok;
+    }
+    if (localCount > IOV_MAX || remoteCount > IOV_MAX || registers.general[5] != 0)
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EINVAL);
+        return GuestSyscall::Result::Ok;
+    }
+
+    std::vector<struct iovec> local(localCount);
+    std::vector<struct iovec> remote(remoteCount);
+    if (!memory.Read(memory.context, (GuestState::GuestAddress)registers.general[1], local.data(), localCount * sizeof(struct iovec)) ||
+        !memory.Read(memory.context, (GuestState::GuestAddress)registers.general[3], remote.data(), remoteCount * sizeof(struct iovec)))
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EFAULT);
+        return GuestSyscall::Result::Ok;
+    }
+
+    uint64_t total = 0;
+    size_t into = 0;
+    uint64_t intoOffset = 0;
+    bool faulted = false;
+    for (const struct iovec& source : remote)
+    {
+        uint64_t offset = 0;
+        while (!faulted && offset < source.iov_len && into < local.size())
+        {
+            uint8_t chunk[4096];
+            uint64_t amount = std::min<uint64_t>({sizeof(chunk), source.iov_len - offset, local[into].iov_len - intoOffset});
+            uint64_t from = (uint64_t)(uintptr_t)source.iov_base + offset;
+            uint64_t to = (uint64_t)(uintptr_t)local[into].iov_base + intoOffset;
+
+            if (!CopyWhatTheKernelCanRead(from, chunk, amount) || !memory.Write(memory.context, (GuestState::GuestAddress)to, chunk, amount))
+            {
+                faulted = true;
+                break;
+            }
+
+            offset += amount;
+            intoOffset += amount;
+            total += amount;
+            if (intoOffset == local[into].iov_len)
+            {
+                into += 1;
+                intoOffset = 0;
+            }
+        }
+    }
+
+    if (faulted && total == 0)
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EFAULT);
+        return GuestSyscall::Result::Ok;
+    }
+
+    registers.general[0] = total;
+    return GuestSyscall::Result::Ok;
+}
+
+static GuestSyscall::Result ProcessControlSyscall(GuestState::Registers& registers)
+{
+    int option = (int)registers.general[0];
+    if (option == PR_SET_SECCOMP || option == PR_SET_SYSCALL_USER_DISPATCH)
+    {
+        registers.general[0] = (uint64_t)(-(int64_t)EPERM);
+        return GuestSyscall::Result::Ok;
+    }
+
+    int returned = prctl(option, (unsigned long)registers.general[1], (unsigned long)registers.general[2],
+                         (unsigned long)registers.general[3], (unsigned long)registers.general[4]);
+    registers.general[0] = ErrnoResult(returned);
+    return GuestSyscall::Result::Ok;
+}
+
+static std::atomic<GuestSyscall::SystemCallHandler> systemCallHandler{nullptr};
+
+void GuestSyscall::SetSystemCallHandler(SystemCallHandler handler)
+{
+    systemCallHandler.store(handler);
+}
+
 GuestSyscall::Result GuestSyscall::Dispatch(GuestState::Registers& registers, const GuestState::MemoryAccessor& memory, Statistics& statistics)
 {
     if (!memory.Read || !memory.Write) return Result::GuestMemoryFault;
@@ -298,6 +433,8 @@ GuestSyscall::Result GuestSyscall::Dispatch(GuestState::Registers& registers, co
         case SYSCALL_WRITE: return WriteSyscall(registers, memory);
         case SYSCALL_READ: return ReadSyscall(registers, memory);
         case SYSCALL_CLOCK_GET_TIME: return ClockGetTimeSyscall(registers, memory);
+        case SYSCALL_CLOCK_NANOSLEEP:
+            return ClockNanosleepSyscall(registers, memory);
         case SYSCALL_GET_TIME_OF_DAY: return GetTimeOfDaySyscall(registers, memory);
         case SYSCALL_FUTEX: return FutexSyscall(registers, memory);
         case SYSCALL_GET_RANDOM: return GetRandomSyscall(registers, memory);
@@ -314,13 +451,22 @@ GuestSyscall::Result GuestSyscall::Dispatch(GuestState::Registers& registers, co
         case SYSCALL_SYNCHRONIZE_DESCRIPTOR: registers.general[0] = ErrnoResult(fsync((int)registers.general[0])); return Result::Ok;
         case SYSCALL_SYNCHRONIZE_DESCRIPTOR_DATA: registers.general[0] = ErrnoResult(fdatasync((int)registers.general[0])); return Result::Ok;
         case SYSCALL_GET_CPU: return GetCpuSyscall(registers, memory);
+        case SYSCALL_PROCESS_CONTROL:
+            return ProcessControlSyscall(registers);
         case SYSCALL_GET_PARENT_PROCESS_ID: registers.general[0] = (uint64_t)getppid(); return Result::Ok;
         case SYSCALL_GET_EFFECTIVE_USER_ID: registers.general[0] = (uint64_t)geteuid(); return Result::Ok;
         case SYSCALL_GET_GROUP_ID: registers.general[0] = (uint64_t)getgid(); return Result::Ok;
         case SYSCALL_GET_EFFECTIVE_GROUP_ID: registers.general[0] = (uint64_t)getegid(); return Result::Ok;
         case SYSCALL_READ_OTHER_PROCESS:
+            return ReadOwnMemorySyscall(registers, memory);
         case SYSCALL_WRITE_OTHER_PROCESS: registers.general[0] = (uint64_t)(-(int64_t)EPERM); return Result::Ok;
         default: break;
+    }
+
+    SystemCallHandler handler = systemCallHandler.load();
+    if (handler && handler(number, registers))
+    {
+        return Result::Ok;
     }
 
     std::atomic_ref<uint64_t>(statistics.unimplemented).fetch_add(1, std::memory_order_relaxed);
@@ -366,6 +512,8 @@ const char* GuestSyscall::SyscallName(uint32_t number)
         case SYSCALL_WRITE: return "write";
         case SYSCALL_READ: return "read";
         case SYSCALL_CLOCK_GET_TIME: return "clock_gettime";
+        case SYSCALL_CLOCK_NANOSLEEP:
+            return "clock_nanosleep";
         case SYSCALL_GET_TIME_OF_DAY: return "gettimeofday";
         case SYSCALL_EXIT_GROUP: return "exit_group";
         case SYSCALL_ADVISE_MEMORY: return "madvise";
@@ -375,6 +523,8 @@ const char* GuestSyscall::SyscallName(uint32_t number)
         case SYSCALL_SYNCHRONIZE_DESCRIPTOR: return "fsync";
         case SYSCALL_SYNCHRONIZE_DESCRIPTOR_DATA: return "fdatasync";
         case SYSCALL_GET_CPU: return "getcpu";
+        case SYSCALL_PROCESS_CONTROL:
+            return "prctl";
         case SYSCALL_GET_PARENT_PROCESS_ID: return "getppid";
         case SYSCALL_GET_EFFECTIVE_USER_ID: return "geteuid";
         case SYSCALL_GET_GROUP_ID: return "getgid";

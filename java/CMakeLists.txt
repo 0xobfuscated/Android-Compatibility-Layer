@@ -23,10 +23,14 @@ find_program(RUNTIME_JAVA java REQUIRED)
 
 set(RUNTIME_D8_JAR ${RUNTIME_HOST_OUT}/framework/d8.jar CACHE FILEPATH "d8 compiler jar")
 
+set(RUNTIME_LIBART_CLASSES ${RUNTIME_AOSP_DIR}/out/soong/.intermediates/libcore/core-libart/android_common/javac/core-libart.jar
+    CACHE FILEPATH "core-libart class jar the framework compiles against")
+
 add_custom_command(
     OUTPUT ${FRAMEWORK_JAR}
     COMMAND ${CMAKE_COMMAND}
             -DCLASSES_DIR=${FRAMEWORK_CLASSES}
+            -DEXTRA_CLASSPATH=${RUNTIME_LIBART_CLASSES}
             -DDEX_DIR=${FRAMEWORK_DEX}
             -DJAR_PATH=${FRAMEWORK_JAR}
             -DJAVAC=${RUNTIME_JAVAC}

@@ -41,6 +41,7 @@ namespace TranslationCache
     Result Lookup(const Configuration& configuration, const std::string& key, Entry& entry);
     Result Store(const Configuration& configuration, const std::string& key, const void* object, uint64_t length, Entry& entry);
     Result Adopt(const Configuration& configuration, const std::string& key, const std::string& objectPath, Entry& entry);
+    std::string ScratchToken();
     Result SweepAbandoned(const Configuration& configuration, uint64_t& removed);
     Result Load(const Entry& entry, std::vector<uint8_t>& object);
 

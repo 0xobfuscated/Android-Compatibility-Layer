@@ -3567,24 +3567,6 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     }
 
     @Override
-    public void invalidateDrawable(Drawable drawable)
-    {
-        boolean handled = false;
-
-        for (Drawable compound : compoundDrawables())
-        {
-            if (compound == drawable)
-            {
-                handled = true;
-                break;
-            }
-        }
-
-        if (handled) invalidate();
-        else super.invalidateDrawable(drawable);
-    }
-
-    @Override
     public boolean hasOverlappingRendering()
     {
         return getBackground() != null && getBackground().getCurrent() != null || mText instanceof Spannable || hasSelection();

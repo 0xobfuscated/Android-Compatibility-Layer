@@ -20,6 +20,8 @@ namespace GuestRuntime
     inline constexpr uint64_t DEFAULT_STUB_REGION_LENGTH = 0x0000000000100000ull;
     inline constexpr uint64_t STUB_HEADER_BYTES = 4096;
     inline constexpr const char* LIBC_PATH = "/apex/com.android.runtime/lib64/bionic/libc.so";
+    inline constexpr const char* PROGRAM_PATH = "/system/bin/app_process64";
+    inline constexpr const char* LINKER_PATH = "/system/bin/linker64";
     inline constexpr uint64_t DEFAULT_STACK_BYTES = 8ull * 1024 * 1024;
     inline constexpr uint64_t DEFAULT_STEP_LIMIT = 2000000000ull;
     inline constexpr uint64_t SENTINEL_RETURN_ADDRESS = 0x00000000DEAD0000ull;
@@ -100,6 +102,8 @@ namespace GuestRuntime
     Result Reserve(Instance& instance, uint64_t length, uint64_t alignment, GuestState::GuestAddress& base);
     Result ReserveScratch(Instance& instance, uint64_t length, uint64_t alignment, GuestState::GuestAddress& base);
     Result Commit(Instance& instance, GuestState::GuestAddress address, uint64_t length, bool readable, bool writable, bool executable);
+    bool ClaimFreeImagePages(Instance& instance, GuestState::GuestAddress address, uint64_t length, bool readable, bool writable,
+                             bool executable);
     Result Protect(Instance& instance, GuestState::GuestAddress address, uint64_t length, bool readable, bool writable, bool executable);
     void* HostPointer(Instance& instance, GuestState::GuestAddress address, uint64_t length);
     void ArenaBounds(const Instance& instance, GuestState::GuestAddress& base, uint64_t& length);

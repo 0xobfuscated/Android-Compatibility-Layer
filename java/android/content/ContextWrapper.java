@@ -174,6 +174,20 @@ public class ContextWrapper extends Context
     }
 
     @Override
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode,
+            android.database.sqlite.SQLiteDatabase.CursorFactory factory)
+    {
+        return mBase.openOrCreateDatabase(name, mode, factory);
+    }
+
+    @Override
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode,
+            android.database.sqlite.SQLiteDatabase.CursorFactory factory, android.database.DatabaseErrorHandler errorHandler)
+    {
+        return mBase.openOrCreateDatabase(name, mode, factory, errorHandler);
+    }
+
+    @Override
     public java.io.File getDir(String name, int mode)
     {
         return mBase.getDir(name, mode);

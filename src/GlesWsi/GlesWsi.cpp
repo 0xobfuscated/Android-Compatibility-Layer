@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 
 #include "AbiBridge/AbiBridge.hpp"
 #include "Overlay/FrameRate.hpp"
+#include "Overlay/Overlay.hpp"
 #include "Platform/DeviceIdentity.hpp"
 #include "Settings/Settings.hpp"
 
@@ -70,6 +72,11 @@ static const char* (*gHostQueryString)(EGLDisplay, EGLint) = nullptr;
 static EGLSyncKHR (*gHostCreateSync)(EGLDisplay, EGLenum, const EGLint*) = nullptr;
 static EGLBoolean (*gHostDestroySync)(EGLDisplay, EGLSyncKHR) = nullptr;
 static EGLint (*gHostDupNativeFence)(EGLDisplay, EGLSyncKHR) = nullptr;
+static EGLSurface (*gHostCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint*) = nullptr;
+static EGLBoolean (*gHostMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = nullptr;
+static EGLint (*gHostGetError)() = nullptr;
+static EGLBoolean (*gHostChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*) = nullptr;
+static EGLBoolean (*gHostTerminate)(EGLDisplay) = nullptr;
 
 struct gbm_device;
 struct gbm_surface;
@@ -373,6 +380,44 @@ static std::vector<uint64_t> SharableModifiers(const HostedWindow::Display& disp
     return modifiers;
 }
 
+static std::mutex gHiddenLock;
+static std::map<EGLSurface, gbm_surface*> gHiddenSurfaces;
+
+static EGLSurface CreateHiddenSurface(EGLDisplay display, EGLConfig config, const EGLint* attributes, uint32_t width, uint32_t height,
+                                      uint32_t visual)
+{
+    gbm_surface* surface = gGbm.createSurface(gHosted.device, width, height, visual, GBM_USE_RENDERING);
+    if (!surface)
+    {
+        return EGL_NO_SURFACE;
+    }
+
+    EGLSurface created = gHostCreateWindowSurface(display, config, (EGLNativeWindowType)surface, attributes);
+    if (created == EGL_NO_SURFACE)
+    {
+        gGbm.destroySurface(surface);
+        return EGL_NO_SURFACE;
+    }
+
+    std::lock_guard<std::mutex> guard(gHiddenLock);
+    gHiddenSurfaces[created] = surface;
+    fprintf(stderr, "[gleswsi] a second window surface is drawn off screen, so the first one stays on the window\n");
+    return created;
+}
+
+static gbm_surface* HiddenSurfaceFor(EGLSurface surface)
+{
+    std::lock_guard<std::mutex> guard(gHiddenLock);
+
+    auto found = gHiddenSurfaces.find(surface);
+    if (found == gHiddenSurfaces.end())
+    {
+        return nullptr;
+    }
+
+    return found->second;
+}
+
 static EGLSurface CreateHostedSurface(EGLDisplay display, EGLConfig config, const EGLint* attributes)
 {
     if (!gHosted.session)
@@ -380,8 +425,6 @@ static EGLSurface CreateHostedSurface(EGLDisplay display, EGLConfig config, cons
         fprintf(stderr, "[gleswsi] the guest wants a window surface before the hosted window exists\n");
         return EGL_NO_SURFACE;
     }
-
-    TeardownHostedSurface(true);
 
     EGLint visual = 0;
     if (!gHostGetConfigAttrib || !gHostGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual) || visual == 0)
@@ -392,6 +435,11 @@ static EGLSurface CreateHostedSurface(EGLDisplay display, EGLConfig config, cons
     uint32_t width = 0;
     uint32_t height = 0;
     HostedWindow::CurrentSize(*gHosted.session, width, height);
+
+    if (gHosted.surface)
+    {
+        return CreateHiddenSurface(display, config, attributes, width, height, (uint32_t)visual);
+    }
 
     HostedWindow::Display hostDisplay = HostedWindow::CurrentDisplay(*gHosted.session);
     std::vector<uint64_t> modifiers = SharableModifiers(hostDisplay, (uint32_t)visual);
@@ -832,15 +880,130 @@ static EGLSurface CreatePlatformWindowSurfaceForGuest(EGLDisplay display, EGLCon
     return CreateWindowSurfaceForGuest(display, config, (EGLNativeWindowType)window, converted);
 }
 
+static char gPbufferStandIn = 0;
+
+static EGLBoolean ChooseConfigForGuest(EGLDisplay display, const EGLint* attributes, EGLConfig* configs, EGLint size, EGLint* count)
+{
+    if (!gHostChooseConfig)
+    {
+        return EGL_FALSE;
+    }
+
+    EGLBoolean chosen = gHostChooseConfig(display, attributes, configs, size, count);
+    if (!chosen || !count || *count != 0 || !attributes || !gHosted.device)
+    {
+        return chosen;
+    }
+
+    std::vector<EGLint> relaxed;
+    bool changed = false;
+
+    for (const EGLint* entry = attributes; entry[0] != EGL_NONE; entry += 2)
+    {
+        EGLint value = entry[1];
+        if (entry[0] == EGL_SURFACE_TYPE && (value & EGL_PBUFFER_BIT) != 0)
+        {
+            value = (value & ~EGL_PBUFFER_BIT) | EGL_WINDOW_BIT;
+            changed = true;
+        }
+
+        relaxed.push_back(entry[0]);
+        relaxed.push_back(value);
+    }
+
+    if (!changed)
+    {
+        return chosen;
+    }
+
+    relaxed.push_back(EGL_NONE);
+    return gHostChooseConfig(display, relaxed.data(), configs, size, count);
+}
+
+static EGLSurface CreatePbufferSurfaceForGuest(EGLDisplay display, EGLConfig config, const EGLint* attributes)
+{
+    if (!gHostCreatePbufferSurface)
+    {
+        return EGL_NO_SURFACE;
+    }
+
+    EGLSurface surface = gHostCreatePbufferSurface(display, config, attributes);
+    if (surface != EGL_NO_SURFACE || !gHosted.device)
+    {
+        return surface;
+    }
+
+    if (gHostGetError)
+    {
+        gHostGetError();
+    }
+    return &gPbufferStandIn;
+}
+
+static EGLBoolean MakeCurrentForGuest(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+{
+    if (draw == &gPbufferStandIn)
+    {
+        draw = EGL_NO_SURFACE;
+    }
+    if (read == &gPbufferStandIn)
+    {
+        read = EGL_NO_SURFACE;
+    }
+
+    if (!gHostMakeCurrent)
+    {
+        return EGL_FALSE;
+    }
+
+    return gHostMakeCurrent(display, draw, read, context);
+}
+
 static EGLBoolean DestroySurfaceForGuest(EGLDisplay display, EGLSurface surface)
 {
+    if (surface == &gPbufferStandIn)
+    {
+        return EGL_TRUE;
+    }
     if (!gHostDestroySurface) return EGL_FALSE;
+
+    gbm_surface* hidden = HiddenSurfaceFor(surface);
+    if (hidden)
+    {
+        EGLBoolean released = gHostDestroySurface(display, surface);
+        gGbm.destroySurface(hidden);
+
+        std::lock_guard<std::mutex> guard(gHiddenLock);
+        gHiddenSurfaces.erase(surface);
+        return released;
+    }
 
     EGLBoolean destroyed = gHostDestroySurface(display, surface);
 
     if (gHosted.surface && surface == gHosted.eglSurface) TeardownHostedSurface(false);
 
     return destroyed;
+}
+
+static EGLBoolean TerminateForGuest(EGLDisplay display)
+{
+    if (!gHostTerminate)
+    {
+        return EGL_FALSE;
+    }
+
+    TeardownHostedSurface(false);
+
+    {
+        std::lock_guard<std::mutex> guard(gHiddenLock);
+        for (auto& hidden : gHiddenSurfaces)
+        {
+            gGbm.destroySurface(hidden.second);
+        }
+        gHiddenSurfaces.clear();
+    }
+
+    return gHostTerminate(display);
 }
 
 static EGLBoolean SwapIntervalForGuest(EGLDisplay display, EGLint interval)
@@ -857,9 +1020,86 @@ static uint64_t MonotonicNanos()
     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
+static void CaptureGuestFrame(EGLDisplay display, EGLSurface surface)
+{
+    static const char* path = Settings::Lookup(Overlay::CAPTURE_SETTING);
+    static uint64_t swaps = 0;
+    constexpr uint64_t CAPTURE_EVERY = 30;
+
+    if (!path || !gHostGetProcAddress || ++swaps % CAPTURE_EVERY != 0)
+    {
+        return;
+    }
+
+    auto querySurface = (PFNEGLQUERYSURFACEPROC)gHostGetProcAddress("eglQuerySurface");
+    auto getInteger = (PFNGLGETINTEGERVPROC)gHostGetProcAddress("glGetIntegerv");
+    auto bindFramebuffer = (PFNGLBINDFRAMEBUFFERPROC)gHostGetProcAddress("glBindFramebuffer");
+    auto bindBuffer = (PFNGLBINDBUFFERPROC)gHostGetProcAddress("glBindBuffer");
+    auto readPixels = (PFNGLREADPIXELSPROC)gHostGetProcAddress("glReadPixels");
+
+    EGLint width = 0;
+    EGLint height = 0;
+    if (!querySurface || !getInteger || !bindFramebuffer || !bindBuffer || !readPixels ||
+        !querySurface(display, surface, EGL_WIDTH, &width) || !querySurface(display, surface, EGL_HEIGHT, &height))
+    {
+        return;
+    }
+
+    GLint framebuffer = 0;
+    GLint packBuffer = 0;
+    getInteger(GL_READ_FRAMEBUFFER_BINDING, &framebuffer);
+    getInteger(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    bindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    std::vector<uint8_t> pixels((size_t)width * (size_t)height * 4);
+    readPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+
+    bindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)framebuffer);
+    bindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuffer);
+
+    FILE* out = fopen(path, "wb");
+    if (!out)
+    {
+        return;
+    }
+
+    const size_t stride = (size_t)width * 4;
+    for (EGLint row = height - 1; row >= 0; --row)
+    {
+        uint8_t* line = pixels.data() + (size_t)row * stride;
+        for (size_t x = 0; x < stride; x += 4)
+        {
+            std::swap(line[x], line[x + 2]);
+        }
+        fwrite(line, 1, stride, out);
+    }
+
+    fclose(out);
+}
+
 static EGLBoolean SwapBuffersForGuest(EGLDisplay display, EGLSurface surface)
 {
     if (!gHostSwapBuffers) return EGL_FALSE;
+
+    gbm_surface* hidden = HiddenSurfaceFor(surface);
+    if (hidden)
+    {
+        EGLBoolean discarded = gHostSwapBuffers(display, surface);
+        if (discarded != EGL_TRUE)
+        {
+            return discarded;
+        }
+
+        gbm_bo* bo = gGbm.lockFrontBuffer(hidden);
+        if (bo)
+        {
+            gGbm.releaseBuffer(hidden, bo);
+        }
+        return discarded;
+    }
+
+    CaptureGuestFrame(display, surface);
 
     EGLBoolean swapped = EGL_FALSE;
 
@@ -1017,6 +1257,13 @@ static bool LoadHostDrivers()
     gHostCreateWindowSurface =
         (EGLSurface(*)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint*))dlsym(gEglDriver, "eglCreateWindowSurface");
     gHostSwapBuffers = (EGLBoolean(*)(EGLDisplay, EGLSurface))dlsym(gEglDriver, "eglSwapBuffers");
+    gHostCreatePbufferSurface =
+        (EGLSurface(*)(EGLDisplay, EGLConfig, const EGLint*))dlsym(gEglDriver, "eglCreatePbufferSurface");
+    gHostMakeCurrent = (EGLBoolean(*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext))dlsym(gEglDriver, "eglMakeCurrent");
+    gHostChooseConfig =
+        (EGLBoolean(*)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*))dlsym(gEglDriver, "eglChooseConfig");
+    gHostGetError = (EGLint(*)())dlsym(gEglDriver, "eglGetError");
+    gHostTerminate = (EGLBoolean(*)(EGLDisplay))dlsym(gEglDriver, "eglTerminate");
     gHostGetProcAddress = (void* (*)(const char*))dlsym(gEglDriver, "eglGetProcAddress");
     gHostGetString = (const GLubyte* (*)(GLenum))dlsym(gGlesDriver, "glGetString");
     gHostGetStringi = (const GLubyte* (*)(GLenum, GLuint))dlsym(gGlesDriver, "glGetStringi");
@@ -1037,8 +1284,15 @@ static void RegisterInterposedEntryPoints(AbiBridge::Registry& registry)
                               SignatureBuilder<decltype(&CreateWindowSurfaceForGuest)>::Build());
     RegisterDerivedEntryPoint(registry, "eglCreatePlatformWindowSurface", (void*)&CreatePlatformWindowSurfaceForGuest,
                               SignatureBuilder<decltype(&CreatePlatformWindowSurfaceForGuest)>::Build());
+    RegisterDerivedEntryPoint(registry, "eglChooseConfig", (void*)&ChooseConfigForGuest,
+                              SignatureBuilder<decltype(&ChooseConfigForGuest)>::Build());
+    RegisterDerivedEntryPoint(registry, "eglCreatePbufferSurface", (void*)&CreatePbufferSurfaceForGuest,
+                              SignatureBuilder<decltype(&CreatePbufferSurfaceForGuest)>::Build());
+    RegisterDerivedEntryPoint(registry, "eglMakeCurrent", (void*)&MakeCurrentForGuest,
+                              SignatureBuilder<decltype(&MakeCurrentForGuest)>::Build());
     RegisterDerivedEntryPoint(registry, "eglDestroySurface", (void*)&DestroySurfaceForGuest,
                               SignatureBuilder<decltype(&DestroySurfaceForGuest)>::Build());
+    RegisterDerivedEntryPoint(registry, "eglTerminate", (void*)&TerminateForGuest, SignatureBuilder<decltype(&TerminateForGuest)>::Build());
     RegisterDerivedEntryPoint(registry, "eglSwapInterval", (void*)&SwapIntervalForGuest, SignatureBuilder<decltype(&SwapIntervalForGuest)>::Build());
     RegisterDerivedEntryPoint(registry, "eglSwapBuffers", (void*)&SwapBuffersForGuest, SignatureBuilder<decltype(&SwapBuffersForGuest)>::Build());
     RegisterDerivedEntryPoint(registry, "glGetString", (void*)&GetStringForGuest, SignatureBuilder<decltype(&GetStringForGuest)>::Build());

@@ -740,6 +740,16 @@ static int FetchElementName(void* context, char* out, int outSize)
     return AndroidfwXmlElementName(static_cast<XmlRequest*>(context)->xml, out, outSize);
 }
 
+static int FetchElementNamespace(void* context, char* out, int outSize)
+{
+    return AndroidfwXmlElementNamespace(static_cast<XmlRequest*>(context)->xml, out, outSize);
+}
+
+static int FetchText(void* context, char* out, int outSize)
+{
+    return AndroidfwXmlText(static_cast<XmlRequest*>(context)->xml, out, outSize);
+}
+
 static int FetchAttributeName(void* context, char* out, int outSize)
 {
     XmlRequest* request = static_cast<XmlRequest*>(context);
@@ -756,6 +766,18 @@ static jstring XmlElementName(JNIEnv* env, jclass, jlong handle)
 {
     XmlRequest request{XmlFrom(handle), 0};
     return Grown(env, &FetchElementName, &request);
+}
+
+static jstring XmlElementNamespace(JNIEnv* env, jclass, jlong handle)
+{
+    XmlRequest request{XmlFrom(handle), 0};
+    return Grown(env, &FetchElementNamespace, &request);
+}
+
+static jstring XmlText(JNIEnv* env, jclass, jlong handle)
+{
+    XmlRequest request{XmlFrom(handle), 0};
+    return Grown(env, &FetchText, &request);
 }
 
 static jstring XmlAttributeName(JNIEnv* env, jclass, jlong handle, jint index)
@@ -775,6 +797,8 @@ static const JNINativeMethod XML_METHODS[] = {
     {"nativeDepth", "(J)I", reinterpret_cast<void*>(&XmlDepth)},
     {"nativeClose", "(J)V", reinterpret_cast<void*>(&XmlClose)},
     {"nativeElementName", "(J)Ljava/lang/String;", reinterpret_cast<void*>(&XmlElementName)},
+    {"nativeElementNamespace", "(J)Ljava/lang/String;", reinterpret_cast<void*>(&XmlElementNamespace)},
+    {"nativeText", "(J)Ljava/lang/String;", reinterpret_cast<void*>(&XmlText)},
     {"nativeLineNumber", "(J)I", reinterpret_cast<void*>(&XmlLineNumber)},
     {"nativeAttributeCount", "(J)I", reinterpret_cast<void*>(&XmlAttributeCount)},
     {"nativeAttributeName", "(JI)Ljava/lang/String;", reinterpret_cast<void*>(&XmlAttributeName)},

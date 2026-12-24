@@ -23,6 +23,7 @@ public class RuntimeWindow extends Window
     private int mStatusBarColor;
     private int mNavigationBarColor;
     private int mDecorCaptionShade = DECOR_CAPTION_SHADE_AUTO;
+    private boolean mBackgroundDecided;
 
     public RuntimeWindow(Context context)
     {
@@ -30,11 +31,18 @@ public class RuntimeWindow extends Window
         mDecor = new DecorView(context);
         mDecor.attachWindow(this);
         mFloating = themeBoolean("windowIsFloating", false);
-        applyWindowBackground(context);
     }
 
-    private void applyWindowBackground(Context context)
+    void applyWindowBackground()
     {
+        if (mBackgroundDecided)
+        {
+            return;
+        }
+
+        mBackgroundDecided = true;
+
+        Context context = getContext();
         int attribute = context.getResources().getIdentifier("windowBackground", "attr", "android");
         if (attribute == 0) return;
 
@@ -49,10 +57,13 @@ public class RuntimeWindow extends Window
 
         if (value.resourceId != 0)
         {
-            android.graphics.drawable.Drawable background = context.getResources().getDrawable(value.resourceId);
-            if (background instanceof android.graphics.drawable.ColorDrawable)
+            try
             {
-                mDecor.setBackgroundColor(((android.graphics.drawable.ColorDrawable)background).getColor());
+                mDecor.setBackground(context.getResources().getDrawable(value.resourceId, context.getTheme()));
+            }
+            catch (RuntimeException unusable)
+            {
+                android.util.Log.w("RuntimeWindow", "the theme's window background could not be loaded", unusable);
             }
         }
     }
@@ -66,6 +77,8 @@ public class RuntimeWindow extends Window
     @Override
     public void setContentView(int layoutResID)
     {
+        applyWindowBackground();
+
         ViewGroup content = mDecor.getContentParent();
         content.removeAllViews();
         getLayoutInflater().inflate(layoutResID, content);
@@ -82,6 +95,8 @@ public class RuntimeWindow extends Window
     @Override
     public void setContentView(View view, ViewGroup.LayoutParams layoutParams)
     {
+        applyWindowBackground();
+
         ViewGroup content = mDecor.getContentParent();
         content.removeAllViews();
         content.addView(view, layoutParams);
@@ -270,6 +285,7 @@ public class RuntimeWindow extends Window
     @Override
     public void setBackgroundDrawable(Drawable drawable)
     {
+        mBackgroundDecided = true;
         mDecor.setBackground(drawable);
     }
 

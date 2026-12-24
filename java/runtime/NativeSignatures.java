@@ -34,15 +34,40 @@ public final class NativeSignatures
 
         ArrayList<String> described = new ArrayList<>();
 
-        for (Method method : subject.getDeclaredMethods())
+        for (Method method : declaredMethods(subject))
         {
-            if (!Modifier.isNative(method.getModifiers())) continue;
+            if (method == null || !Modifier.isNative(method.getModifiers()))
+            {
+                continue;
+            }
 
-            described.add(method.getName());
-            described.add(signatureOf(method));
+            try
+            {
+                String signature = signatureOf(method);
+                described.add(method.getName());
+                described.add(signature);
+            }
+            catch (Throwable missing)
+            {
+                android.util.Log.w("NativeSignatures", "cannot bind " + binaryName + "." + method.getName() + ": " + missing);
+            }
         }
 
         return described.toArray(new String[0]);
+    }
+
+    private static Method[] declaredMethods(Class<?> subject)
+    {
+        try
+        {
+            Method unchecked = Class.class.getDeclaredMethod("getDeclaredMethodsUnchecked", boolean.class);
+            unchecked.setAccessible(true);
+            return (Method[])unchecked.invoke(subject, false);
+        }
+        catch (ReflectiveOperationException unavailable)
+        {
+            return subject.getDeclaredMethods();
+        }
     }
 
     private static String signatureOf(Method method)

@@ -1,19 +1,24 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <malloc.h>
 #include <netinet/in.h>
 #include <netpacket/packet.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "GuestLibc/GuestLibc.hpp"
 #include "GuestLibc/HostBridge.hpp"
+#include "GuestSyscall/GuestSyscall.hpp"
 #include "Platform/DeviceIdentity.hpp"
 #include "Settings/Settings.hpp"
 
@@ -88,7 +93,7 @@ static void CheckAndroidTree()
     mkdir(data.c_str(), 0755);
     mkdir(external.c_str(), 0755);
 
-    HostBridge::MapAndroidTree(data.c_str(), external.c_str(), "/usr/share", "com.example.probe");
+    HostBridge::MapAndroidTree(data.c_str(), external.c_str(), "/usr/share", "com.example.probe", data.c_str());
 
     int written = HostBridge::OpenFile("/data/data/com.example.probe/saved.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     Expect(written >= 0, "the guest can create a file under its android data directory");
@@ -106,8 +111,28 @@ static void CheckAndroidTree()
     Expect(HostBridge::OpenFile("/data/data/com.other.app/saved.txt", O_RDONLY, 0) < 0,
            "another package's data directory does not resolve");
 
+    Expect(HostBridge::CheckAccess("/system/fonts/saved.txt", F_OK) == 0, "the android font folder is served from the font directory");
+
+    int fontList = HostBridge::OpenFile("/system/etc/fonts.xml", O_RDONLY, 0);
+    Expect(fontList >= 0, "native code finds an android font list");
+    if (fontList >= 0)
+    {
+        close(fontList);
+    }
+
+    HostBridge::MapLibraryDirectory("/data/app/com.example.probe/lib/arm64", data);
+    Expect(HostBridge::CheckAccess("/data/app/com.example.probe/lib/arm64/saved.txt", F_OK) == 0,
+           "a library opens through its installed android path");
+    Expect(HostBridge::AndroidLibraryPath(data + "/libprobe.so") == "/data/app/com.example.probe/lib/arm64/libprobe.so",
+           "a loaded library is reported under its installed android path");
+    Expect(HostBridge::AndroidLibraryPath("/system/lib64/libc.so") == "/system/lib64/libc.so",
+           "a platform library keeps its own path");
+
     HostBridge::RemovePath("/data/data/com.example.probe/saved.txt");
     Expect(stat((data + "/saved.txt").c_str(), &details) != 0, "removing through the android name removed the host file");
+
+    HostBridge::SetProgramName("/data/app/com.example.probe");
+    Expect(strcmp(HostBridge::ProgramName(), "com.example.probe") == 0, "the program name is kept without its directory");
 
     HostBridge::MapAndroidTree("", "", "", "");
     Expect(HostBridge::OpenFile("/data/data/com.example.probe/saved.txt", O_RDONLY, 0) < 0,
@@ -296,6 +321,18 @@ static void CheckGuestMaps(const std::string& libraryPath)
     }
 
     HostBridge::SetMapsProvider(nullptr, nullptr);
+
+    HostBridge::SetAuxiliaryVectorProvider(&FakeGuestMaps, (void*)&libraryPath);
+    int vector = HostBridge::OpenFile("/proc/self/auxv", O_RDONLY, 0);
+    memset(line, 0, sizeof(line));
+    Expect(vector >= 0 && read(vector, line, sizeof(line) - 1) > 0 && strstr(line, libraryPath.c_str()),
+           "the auxiliary vector file is the guest's, not the host's");
+    if (vector >= 0)
+    {
+        close(vector);
+    }
+
+    HostBridge::SetAuxiliaryVectorProvider(nullptr, nullptr);
 }
 
 struct AndroidAddressInfo
@@ -430,6 +467,10 @@ static void CheckNetworking(bool enabled)
         Expect(guest == -1, "sockets remain denied without --network");
     }
 
+    char printed[16] = {};
+    CallGuest(instance, "snprintf", {(uint64_t)(uintptr_t)printed, sizeof(printed), (uint64_t)(uintptr_t)"[%p]", 0});
+    Expect(strcmp(printed, "[0x0]") == 0, "a null pointer prints as it does on Android");
+
     GuestRuntime::Destroy(instance);
     Settings::Unset("network");
 }
@@ -454,8 +495,146 @@ static void CheckAllocationSteps()
     Expect(!HostBridge::AllocateZeroed(UINT64_MAX / 2, 3), "an overflowing calloc is refused");
 }
 
+static void CheckRawFileCalls()
+{
+    GuestState::Registers registers{};
+    registers.general[0] = (uint64_t)AT_FDCWD;
+    registers.general[1] = (uint64_t)"/proc/cpuinfo";
+
+    Expect(GuestLibc::ServeSystemCall(56, registers), "a raw openat is served");
+
+    int descriptor = (int)registers.general[0];
+    char content[32] = {};
+    Expect(descriptor >= 0 && read(descriptor, content, sizeof(content) - 1) > 0, "a raw openat opens the file");
+    Expect(HostBridge::ProcessorDescription().rfind(content, 0) == 0, "a raw openat sees the guest processor, not the host one");
+
+    registers.general[0] = (uint64_t)descriptor;
+    Expect(GuestLibc::ServeSystemCall(57, registers) && registers.general[0] == 0, "a raw close closes it");
+
+    registers.general[0] = (uint64_t)AT_FDCWD;
+    registers.general[1] = (uint64_t)"/no/such/file";
+    registers.general[2] = 0;
+    Expect(GuestLibc::ServeSystemCall(48, registers) && (int64_t)registers.general[0] == -ENOENT,
+           "a failing raw call returns the negated error number");
+
+    descriptor = HostBridge::OpenFileAt(AT_FDCWD, "/proc/cpuinfo", 0, 0);
+    char direct[32] = {};
+    Expect(descriptor >= 0 && read(descriptor, direct, sizeof(direct) - 1) > 0 && memcmp(direct, content, sizeof(direct)) == 0,
+           "openat in libc substitutes the same system files");
+    close(descriptor);
+
+    Expect(!GuestLibc::ServeSystemCall(9999, registers), "an unknown system call is left alone");
+}
+
+static void CheckPollUntil()
+{
+    int descriptors[2] = {};
+    if (pipe(descriptors) != 0)
+    {
+        Expect(false, "the ppoll check needs a pipe");
+        return;
+    }
+
+    struct pollfd watched{};
+    watched.fd = descriptors[0];
+    watched.events = POLLIN;
+
+    struct timespec immediate{};
+    Expect(HostBridge::PollDescriptorsUntil(&watched, 1, &immediate, nullptr) == 0,
+           "ppoll with an elapsed timeout reports nothing rather than blocking");
+
+    struct timespec brief{};
+    brief.tv_nsec = 1000000;
+    Expect(HostBridge::PollDescriptorsUntil(&watched, 1, &brief, nullptr) == 0,
+           "ppoll waits out a sub-second timeout and then reports nothing");
+
+    char byte = 'x';
+    Expect(write(descriptors[1], &byte, 1) == 1, "a byte can be put on the pipe");
+
+    struct timespec patient{};
+    patient.tv_sec = 1;
+    watched.revents = 0;
+    Expect(HostBridge::PollDescriptorsUntil(&watched, 1, &patient, nullptr) == 1 && (watched.revents & POLLIN) != 0,
+           "ppoll waits up to its timespec for a ready descriptor");
+
+    watched.revents = 0;
+    Expect(HostBridge::PollDescriptorsUntil(&watched, 1, nullptr, nullptr) == 1,
+           "ppoll with no timeout still returns as soon as a descriptor is ready");
+
+    close(descriptors[0]);
+    close(descriptors[1]);
+}
+
+static bool PlainRead(void*, GuestState::GuestAddress address, void* destination, uint64_t length)
+{
+    memcpy(destination, (const void*)(uintptr_t)address, length);
+    return true;
+}
+
+static bool PlainWrite(void*, GuestState::GuestAddress address, const void* source, uint64_t length)
+{
+    memcpy((void*)(uintptr_t)address, source, length);
+    return true;
+}
+
+static uint64_t CallSystem(GuestState::Registers& registers)
+{
+    GuestState::MemoryAccessor memory{};
+    memory.Read = &PlainRead;
+    memory.Write = &PlainWrite;
+
+    GuestSyscall::Statistics statistics{};
+    GuestSyscall::Dispatch(registers, memory, statistics);
+    return registers.general[0];
+}
+
+static int64_t ReadThroughSystemCall(pid_t process, const void* from, void* to, size_t length)
+{
+    struct iovec local = {to, length};
+    struct iovec remote = {(void*)from, length};
+    GuestState::Registers registers{};
+    registers.general[8] = GuestSyscall::SYSCALL_READ_OTHER_PROCESS;
+    registers.general[0] = (uint64_t)process;
+    registers.general[1] = (uint64_t)(uintptr_t)&local;
+    registers.general[2] = 1;
+    registers.general[3] = (uint64_t)(uintptr_t)&remote;
+    registers.general[4] = 1;
+
+    return (int64_t)CallSystem(registers);
+}
+
+static void CheckSleepingThroughSystemCall()
+{
+    struct timespec span = {0, 20000000};
+    struct timespec before = {};
+    struct timespec after = {};
+    GuestState::Registers registers{};
+    registers.general[8] = GuestSyscall::SYSCALL_CLOCK_NANOSLEEP;
+    registers.general[0] = CLOCK_MONOTONIC;
+    registers.general[2] = (uint64_t)(uintptr_t)&span;
+
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    uint64_t result = CallSystem(registers);
+    clock_gettime(CLOCK_MONOTONIC, &after);
+
+    long waited = (after.tv_sec - before.tv_sec) * 1000000000L + (after.tv_nsec - before.tv_nsec);
+    Expect(result == 0 && waited >= span.tv_nsec, "a sleep made by system call really waits");
+}
+
+static void CheckReadingOwnMemory()
+{
+    char source[8] = "guest";
+    char copy[8] = {};
+    Expect(ReadThroughSystemCall(getpid(), source, copy, sizeof(source)) == (int64_t)sizeof(source) && strcmp(copy, "guest") == 0,
+           "a process can read its own memory");
+    Expect(ReadThroughSystemCall(getpid(), (const void*)8, copy, sizeof(copy)) == -EFAULT, "an unmapped address is refused, not crashed on");
+    Expect(ReadThroughSystemCall(getppid(), source, copy, sizeof(source)) == -EPERM, "another process stays unreadable");
+}
+
 int main()
 {
+    CheckReadingOwnMemory();
+    CheckSleepingThroughSystemCall();
     ExpectPlan("", 0, 0, 0, "an empty format takes no arguments");
     ExpectPlan("no conversions here", 0, 0, 0, "a literal format takes no arguments");
     ExpectPlan("100%% done", 0, 0, 0, "a doubled percent is not a conversion");
@@ -498,6 +677,8 @@ int main()
     CheckAndroidTree();
     CheckAllocationSteps();
     CheckOpenFlags();
+    CheckPollUntil();
+    CheckRawFileCalls();
     CheckEventPoll();
     CheckSystemDescription();
     CheckGuestMaps("/data/app/guest/lib/arm64/libexample.so");

@@ -8,6 +8,7 @@ public final class MessageQueue
     private runtime.Poller mPoller;
     private boolean mBlocked;
     private boolean mPendingWake;
+    private long mPolledAt;
 
     MessageQueue(boolean quitAllowed)
     {
@@ -133,6 +134,11 @@ public final class MessageQueue
         if (mPoller != null && mBlocked) mPoller.wake();
     }
 
+    private synchronized boolean hasMessageFromBeforeLastPoll()
+    {
+        return mMessages != null && mMessages.when < mPolledAt;
+    }
+
     Message next()
     {
         runtime.Poller readyPoller;
@@ -140,8 +146,9 @@ public final class MessageQueue
         {
             readyPoller = mPoller;
         }
-        if (readyPoller != null)
+        if (readyPoller != null && !hasMessageFromBeforeLastPoll())
         {
+            mPolledAt = SystemClock.uptimeMillis();
             readyPoller.poll(0);
         }
 

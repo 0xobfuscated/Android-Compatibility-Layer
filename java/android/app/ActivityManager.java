@@ -205,6 +205,11 @@ public class ActivityManager
         return false;
     }
 
+    public static boolean isRunningInUserTestHarness()
+    {
+        return false;
+    }
+
     public static boolean isRunningInTestHarness()
     {
         return false;
@@ -284,6 +289,49 @@ public class ActivityManager
 
     public static class TaskDescription
     {
+        public static final class Builder
+        {
+            private String mBuiltLabel;
+            private int mBuiltColor;
+
+            public Builder setLabel(String label)
+            {
+                mBuiltLabel = label;
+                return this;
+            }
+
+            public Builder setIcon(int iconRes)
+            {
+                return this;
+            }
+
+            public Builder setPrimaryColor(int color)
+            {
+                mBuiltColor = color;
+                return this;
+            }
+
+            public Builder setBackgroundColor(int color)
+            {
+                return this;
+            }
+
+            public Builder setStatusBarColor(int color)
+            {
+                return this;
+            }
+
+            public Builder setNavigationBarColor(int color)
+            {
+                return this;
+            }
+
+            public TaskDescription build()
+            {
+                return new TaskDescription(mBuiltLabel, mBuiltColor);
+            }
+        }
+
         private final String mLabel;
         private final int mPrimaryColor;
 

@@ -1,6 +1,7 @@
 #include "FrameworkJni/WindowBridge.hpp"
 
 #include <cerrno>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -131,13 +132,26 @@ void WindowBridge::Close(Session& session)
     session.open = false;
 }
 
-static void ClearToTransparent(Rasterizer::Surface& surface)
+static constexpr uint32_t OPAQUE_BLACK_PIXEL = 0xff000000u;
+
+static void ClearForDrawing(WindowBridge::Session& session)
 {
-    if (!surface.pixels) return;
+    const Rasterizer::Surface& surface = session.target;
+    if (!surface.pixels)
+    {
+        return;
+    }
+
+    uint32_t pixel = OPAQUE_BLACK_PIXEL;
+    if (session.transparent || session.guestPresents)
+    {
+        pixel = 0;
+    }
 
     for (uint32_t row = 0; row < surface.height; row++)
     {
-        std::memset(surface.pixels + static_cast<size_t>(row) * surface.stride, 0, static_cast<size_t>(surface.width) * 4);
+        uint32_t* line = reinterpret_cast<uint32_t*>(surface.pixels + static_cast<size_t>(row) * surface.stride);
+        std::fill_n(line, surface.width, pixel);
     }
 }
 
@@ -166,10 +180,7 @@ WindowBridge::Result WindowBridge::BeginFrame(Session& session)
         Rasterizer::WrapSurface(hostedBuffer->pixels, session.hosted.width, session.hosted.height, session.hosted.stride, session.target);
         Rasterizer::Begin(session.target, session.canvas);
 
-        if (session.transparent || session.guestPresents)
-        {
-            ClearToTransparent(session.target);
-        }
+        ClearForDrawing(session);
 
         return Result::Ok;
     }
@@ -202,10 +213,7 @@ WindowBridge::Result WindowBridge::BeginFrame(Session& session)
     Rasterizer::WrapSurface(buffer->pixels, buffer->width, buffer->height, buffer->stride, session.target);
     Rasterizer::Begin(session.target, session.canvas);
 
-    if (session.transparent || session.guestPresents)
-    {
-        ClearToTransparent(session.target);
-    }
+    ClearForDrawing(session);
 
     return Result::Ok;
 }

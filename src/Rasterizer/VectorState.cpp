@@ -47,12 +47,19 @@ const Rasterizer::Transform& Rasterizer::CurrentTransform(const Canvas& canvas)
     return StateAt(canvas, canvas.depth - 1).transform;
 }
 
+static void SyncPixelOrigin(Rasterizer::State& state)
+{
+    state.translateX = static_cast<int32_t>(std::lround(state.transform.translateX));
+    state.translateY = static_cast<int32_t>(std::lround(state.transform.translateY));
+}
+
 Rasterizer::Result Rasterizer::Concat(Canvas& canvas, const Transform& transform)
 {
     if (canvas.depth < 1) return Result::StateStackUnderflow;
 
     State& state = TopState(canvas);
     state.transform = Multiply(state.transform, transform);
+    SyncPixelOrigin(state);
 
     return Result::Ok;
 }
@@ -61,7 +68,9 @@ Rasterizer::Result Rasterizer::SetTransform(Canvas& canvas, const Transform& tra
 {
     if (canvas.depth < 1) return Result::StateStackUnderflow;
 
-    TopState(canvas).transform = transform;
+    State& state = TopState(canvas);
+    state.transform = transform;
+    SyncPixelOrigin(state);
     return Result::Ok;
 }
 
@@ -170,7 +179,7 @@ Rasterizer::Result Rasterizer::ClipPath(Canvas& canvas, const Path& path, FillRu
     return drawn;
 }
 
-static Rasterizer::Rect MapBounds(const Rasterizer::Transform& transform, const Rasterizer::Rect& bounds)
+Rasterizer::Rect Rasterizer::MapBounds(const Transform& transform, const Rect& bounds)
 {
     float cornerX[4] = {static_cast<float>(bounds.left), static_cast<float>(bounds.right),
                         static_cast<float>(bounds.right), static_cast<float>(bounds.left)};

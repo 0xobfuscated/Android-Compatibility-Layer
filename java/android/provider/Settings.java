@@ -468,6 +468,11 @@ public final class Settings
             }
         }
 
+        public static float getFloat(ContentResolver resolver, String name) throws SettingNotFoundException
+        {
+            return requireFloat(TABLE, name);
+        }
+
         public static float getFloat(ContentResolver resolver, String name, float fallback)
         {
             String value = TABLE.get(name);

@@ -10,6 +10,9 @@ namespace VectorTests
     void ShiftFamily(VectorHarness::State& state);
     void BitCounting(VectorHarness::State& state);
     void ByteReversal(VectorHarness::State& state);
+    void AddNarrowHigh(VectorHarness::State& state);
+    void VectorBitReversal(VectorHarness::State& state);
+    void ShiftInsert(VectorHarness::State& state);
     void ConditionalSelect(VectorHarness::State& state);
     void MultiplyHigh(VectorHarness::State& state);
     void DivideByZero(VectorHarness::State& state);
